@@ -241,3 +241,10 @@ def test_kim_signals():
     assert "수출 증가율(3개월 평균) 정점 통과 가능성" in titles
     assert any(t.startswith("코스피가 HP 추세 아래로") for t in titles)
     assert any(t.startswith("시가총액/M2 비율 60% 이하") for t in titles)
+
+
+def test_signals_are_tagged_by_region():
+    d = {"us_hy_oas": monthly([5.3]), "kr_spread_m": monthly([-0.1])}
+    regions = {s.title: s.region for s in signals.evaluate(d)}
+    assert regions["미국 신용스프레드 경계 수준 돌파"] == signals.US
+    assert regions["한국 장단기 금리차 역전"] == signals.KR

@@ -69,6 +69,9 @@ def build(raw: dict) -> dict:
     ex = exports.build_exports(raw.get("export_total"))
     d["exports"] = ex
     d["sector_exports"] = exports.build_sector_exports({name: raw.get(k) for k, name in EXPORT_SECTORS.items()})
+    if "kospi_close" in raw:
+        # ECOS 월말 종가는 한 달 늦게 나오므로 그 뒤 달은 Yahoo 종가로 이어 붙인다
+        d["kospi_ext"] = analysis.extend_with(raw["kospi_close"], raw.get("kospi_yahoo"))
     if "kospi_close" in raw and not ex.empty:
         try:  # 적정 코스피 계수는 지금 받은 데이터 전체로 추정한다
             fit = analysis.fit_loglog(raw["kospi_close"], ex["daily_avg"])
@@ -76,7 +79,7 @@ def build(raw: dict) -> dict:
             fit = None
         if fit is not None:
             fair = analysis.fair_kospi(ex["daily_avg"], fit.scale, fit.b)
-            g = analysis.gap(raw["kospi_close"], fair)
+            g = analysis.gap(d["kospi_ext"], fair)  # 계수는 ECOS 확정치로, 괴리율은 최근 달까지
             if not g.empty:
                 d["kospi_fit"], d["kospi_fair"], d["kospi_gap"] = fit, fair, g
     build_kim(raw, d, ex)
@@ -85,10 +88,8 @@ def build(raw: dict) -> dict:
 
 def build_kim(raw: dict, d: dict, ex: pd.DataFrame) -> None:
     """김영익 기준: HP 추세 이탈, 수출 증가율 3개월 평균, 시가총액/M2, 버핏지수."""
-    if "kospi_close" in raw:
-        # ECOS 월말 종가는 한 달 늦게 나오므로 이번 달은 Yahoo 최근 가격으로 이어 붙인다
-        kospi = analysis.extend_with(raw["kospi_close"], raw.get("kospi_yahoo"))
-        d["kospi_ext"] = kospi
+    if "kospi_ext" in d:
+        kospi = d["kospi_ext"]
         if len(kospi) > 24:
             d["kospi_hp"] = analysis.trend_gap(kospi, HP_LAMBDA)
     if not ex.empty:
@@ -148,37 +149,56 @@ with st.sidebar:
 
 
 # ---------------- 본문 ----------------
-def header_and_signals():
+def metric(col, label, s, fmt, unit="", delta_fmt=None, when="%Y.%m"):
+    if s is None or len(s) == 0:
+        col.metric(label, "-")
+        return
+    delta = None
+    if delta_fmt and len(s) > 1:
+        delta = delta_fmt.format(s.iloc[-1] - s.iloc[-2])
+    col.metric(label, fmt.format(s.iloc[-1]) + unit, delta, help=f"기준: {s.index[-1]:{when}}")
+
+
+def show_signals(sigs: list) -> None:
+    if not sigs:
+        return st.success("현재 경보 없음", icon="🟢")
+    for s in sigs:
+        icon, box = LEVEL_STYLE[s.level]
+        box(f"**{s.title}** — {s.detail}", icon=icon)
+
+
+def header() -> list:
     st.title("경제 상황판")
-    st.caption(f"마지막 갱신 {datetime.now():%Y-%m-%d %H:%M:%S}")
-
-    cols = st.columns(7)
-    def metric(col, label, s, fmt, unit="", delta_fmt=None, when="%Y.%m"):
-        if s is None or len(s) == 0:
-            col.metric(label, "-")
-            return
-        delta = None
-        if delta_fmt and len(s) > 1:
-            delta = delta_fmt.format(s.iloc[-1] - s.iloc[-2])
-        col.metric(label, fmt.format(s.iloc[-1]) + unit, delta, help=f"기준: {s.index[-1]:{when}}")
-
-    metric(cols[0], "선행지수 순환변동치", d.get("cli_cycle"), "{:.1f}", delta_fmt="{:+.1f}")
-    metric(cols[1], "한국 금리차 10Y−1Y", d.get("kr_spread").daily if d.get("kr_spread") else None, "{:+.2f}", "%p",
-           "{:+.2f}", when="%Y-%m-%d")
-    metric(cols[2], "미국 금리차 10Y−3M", d.get("us_t10y3m"), "{:+.2f}", "%p", "{:+.2f}", when="%Y-%m-%d")
-    metric(cols[3], "한국 신용스프레드", d.get("credit_spread"), "{:.2f}", "%p", "{:+.3f}", when="%Y-%m-%d")
-    metric(cols[4], "미국 하이일드 스프레드", d.get("us_hy_oas"), "{:.2f}", "%", "{:+.2f}", when="%Y-%m-%d")
-    metric(cols[5], "뉴스심리 3개월 평균", d.get("nsi_ma3"), "{:.1f}", delta_fmt="{:+.1f}")
-    gap = d.get("kospi_gap")
-    metric(cols[6], "코스피 괴리율", None if gap is None else gap * 100, "{:+.1f}", "%", "{:+.1f}")
-
     sigs = signals.evaluate(d)
-    if sigs:
-        for s in sigs:
-            icon, box = LEVEL_STYLE[s.level]
-            box(f"**{s.title}** — {s.detail}", icon=icon)
-    else:
-        st.success("현재 경보 없음", icon="🟢")
+    counts = []
+    for region in (signals.KR, signals.US):
+        mine = [s for s in sigs if s.region == region]
+        worst = mine[0].level if mine else signals.GOOD  # evaluate 는 심각한 순으로 정렬해 돌려준다
+        counts.append(f"{LEVEL_STYLE[worst][0]} {region} 경보 {len(mine)}건")
+    st.caption(f"마지막 갱신 {datetime.now():%Y-%m-%d %H:%M:%S}  ·  " + "  ·  ".join(counts))
+    return sigs
+
+
+def summary_kr(sigs: list) -> None:
+    cols = st.columns(6)
+    metric(cols[0], "선행지수 순환변동치", d.get("cli_cycle"), "{:.1f}", delta_fmt="{:+.1f}")
+    metric(cols[1], "OECD 한국 선행지수", d.get("oecd_cli_kor"), "{:.2f}", delta_fmt="{:+.2f}")
+    metric(cols[2], "금리차 10Y−1Y", d.get("kr_spread").daily if d.get("kr_spread") else None, "{:+.2f}", "%p",
+           "{:+.2f}", when="%Y-%m-%d")
+    metric(cols[3], "신용스프레드", d.get("credit_spread"), "{:.2f}", "%p", "{:+.3f}", when="%Y-%m-%d")
+    metric(cols[4], "뉴스심리 3개월 평균", d.get("nsi_ma3"), "{:.1f}", delta_fmt="{:+.1f}")
+    gap = d.get("kospi_gap")
+    metric(cols[5], "코스피 괴리율", None if gap is None else gap * 100, "{:+.1f}", "%", "{:+.1f}")
+    show_signals([s for s in sigs if s.region == signals.KR])
+
+
+def summary_us(sigs: list) -> None:
+    cols = st.columns(4)
+    metric(cols[0], "금리차 10Y−3M", d.get("us_t10y3m"), "{:+.2f}", "%p", "{:+.2f}", when="%Y-%m-%d")
+    metric(cols[1], "하이일드 스프레드", d.get("us_hy_oas"), "{:.2f}", "%", "{:+.2f}", when="%Y-%m-%d")
+    metric(cols[2], "국채 10년 (월평균)", d.get("us_gs10"), "{:.2f}", "%", "{:+.2f}")
+    metric(cols[3], "S&P500", d.get("sp500"), "{:,.0f}", delta_fmt="{:+,.0f}")
+    show_signals([s for s in sigs if s.region == signals.US])
 
 
 def tab_cli():
@@ -260,7 +280,7 @@ def tab_nsi():
 
 
 def tab_kospi():
-    kospi, ex = d.get("kospi_close"), d["exports"]
+    kospi, ex = d.get("kospi_ext"), d["exports"]
     if kospi is None or ex.empty:
         return missing(*(["코스피 월말 종가"] if kospi is None else []), *(["일평균 수출"] if ex.empty else []))
 
@@ -270,8 +290,10 @@ def tab_kospi():
     scale, b, std = fit.scale, fit.b, fit.resid_std
     k0m, k1m = gap.index[0], gap.index[-1]
     st.markdown(f"적정 코스피 **K̂ = {scale:.2f} × E^{b:.3f}**  ·  괴리율 G = K / K̂ − 1  ·  표준편차 {std:.1%}")
-    st.caption(f"ln K = a + b ln E 를 지금 받은 데이터 전체({k0m:%Y.%m}~{k1m:%Y.%m}, {fit.n}개월)로 추정했습니다. "
-               f"R² = {fit.r2:.3f}. 새 달이 발표되면 계수도 다시 계산됩니다.")
+    st.caption(f"ln K = a + b ln E 를 지금 받은 데이터 전체({k0m:%Y.%m}~{min(k1m, d["kospi_close"].index[-1]):%Y.%m}, {fit.n}개월)로 추정했습니다. "
+               f"R² = {fit.r2:.3f}. 새 달이 발표되면 계수도 다시 계산됩니다."
+               + (f" ECOS 월말 종가가 아직 없는 {d['kospi_close'].index[-1] + pd.DateOffset(months=1):%Y.%m}부터는 "
+                  "Yahoo(^KS11) 종가를 씁니다." if kospi.index[-1] > d["kospi_close"].index[-1] else ""))
     months = list(gap.index)
     default_start = max(0, len(months) - 11)
     start, end = st.select_slider("기간", options=months, value=(months[default_start], months[-1]),
@@ -309,16 +331,18 @@ def tab_us_spread():
     st.caption("붉은 띠는 미국 금리차가 0%p 아래로 역전된 구간입니다.")
 
 
-def tab_credit():
-    st.subheader("한국: 회사채 3년 AA− − 국고채 3년")
+def tab_credit_kr():
+    st.subheader("회사채 3년 AA− − 국고채 3년")
     cs = d.get("credit_spread")
     if cs is None:
-        missing("회사채 3년 AA−, 국고채 3년")
-    else:
-        since = str(st.slider("시작 연도", 2000, datetime.now().year, 2015, key="cs_since"))
-        st.plotly_chart(charts.credit_spread_chart(cs, since), width="stretch")
-        st.caption("회색 띠는 2000년 이후 장기 평균 ±1 표준편차입니다.")
-    st.subheader("미국: 하이일드 신용스프레드 (ICE BofA OAS)")
+        return missing("회사채 3년 AA−, 국고채 3년")
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2015, key="cs_since"))
+    st.plotly_chart(charts.credit_spread_chart(cs, since), width="stretch")
+    st.caption("회색 띠는 2000년 이후 장기 평균 ±1 표준편차입니다.")
+
+
+def tab_credit_us():
+    st.subheader("하이일드 신용스프레드 (ICE BofA OAS)")
     hy = d.get("us_hy_oas")
     if hy is None:
         return missing("미국 하이일드 스프레드")
@@ -390,20 +414,18 @@ def rate_vs_stock(prefix: str, rate_m: pd.Series, stock: pd.Series, rate_name: s
                f"점선과 회색 구간은 {stock_name} 마지막 달 이후로, 이동한 금리 역수가 미리 보여 주는 부분입니다.")
 
 
-def tab_rate_stock():
-    kr, us = st.tabs(["한국 (국고채 10년 vs 코스피)", "미국 (국채 10년 vs S&P500)"])
-    with kr:
-        ktb10, kospi = d.get("ktb_10y"), d.get("kospi_close")
-        if ktb10 is None or kospi is None:
-            missing(*(["국고채 10년"] if ktb10 is None else []), *(["코스피 월말 종가"] if kospi is None else []))
-        else:
-            rate_vs_stock("rk", analysis.to_month(ktb10), kospi, "국고채 10년", "코스피", 18)
-    with us:
-        gs10, spx = d.get("us_gs10"), d.get("sp500")
-        if gs10 is None or spx is None:
-            missing(*(["미국 국채 10년"] if gs10 is None else []), *(["S&P500"] if spx is None else []))
-        else:
-            rate_vs_stock("ru", gs10, spx, "미국 국채 10년", "S&P500", 72)
+def tab_rate_stock_kr():
+    ktb10, kospi = d.get("ktb_10y"), d.get("kospi_close")
+    if ktb10 is None or kospi is None:
+        return missing(*(["국고채 10년"] if ktb10 is None else []), *(["코스피 월말 종가"] if kospi is None else []))
+    rate_vs_stock("rk", analysis.to_month(ktb10), kospi, "국고채 10년", "코스피", 18)
+
+
+def tab_rate_stock_us():
+    gs10, spx = d.get("us_gs10"), d.get("sp500")
+    if gs10 is None or spx is None:
+        return missing(*(["미국 국채 10년"] if gs10 is None else []), *(["S&P500"] if spx is None else []))
+    rate_vs_stock("ru", gs10, spx, "미국 국채 10년", "S&P500", 72)
 
 
 def tab_kim():
@@ -496,17 +518,33 @@ def tab_kim():
                        + (f" 마지막 점({est:%Y.%m})은 코스피 변화율만 반영한 추정치입니다." if est is not None else ""))
 
 
-def body():
-    reload()
-    header_and_signals()
-    tabs = st.tabs(["선행지수", "수출", "장단기 금리차", "뉴스심리 vs 선행지수", "적정 코스피", "미국 금리차", "신용스프레드", "시장금리 vs 기준금리", "금리 vs 주가", "김영익 기준"])
-    for tab, fn in zip(tabs, [tab_cli, tab_exports, tab_spread, tab_nsi, tab_kospi, tab_us_spread, tab_credit, tab_rates,
-                              tab_rate_stock, tab_kim]):
+KR_TABS = {
+    "선행지수": tab_cli, "수출": tab_exports, "장단기 금리차": tab_spread, "뉴스심리 vs 선행지수": tab_nsi,
+    "적정 코스피": tab_kospi, "신용스프레드": tab_credit_kr, "시장금리 vs 기준금리": tab_rates,
+    "금리 vs 주가": tab_rate_stock_kr, "김영익 기준": tab_kim,
+}
+US_TABS = {"장단기 금리차": tab_us_spread, "신용스프레드": tab_credit_us, "금리 vs 주가": tab_rate_stock_us}
+
+
+def draw_tabs(groups: dict) -> None:
+    for tab, fn in zip(st.tabs(list(groups)), groups.values()):
         with tab:
             try:
                 fn()
             except Exception as e:  # 한 탭이 실패해도 나머지 상황판은 계속 보이게
                 st.error(f"이 탭을 그리는 중 오류가 났습니다: {e}")
+
+
+def body():
+    reload()
+    sigs = header()
+    kr, us = st.tabs(["한국", "미국"])
+    with kr:
+        summary_kr(sigs)
+        draw_tabs(KR_TABS)
+    with us:
+        summary_us(sigs)
+        draw_tabs(US_TABS)
 
 
 if refresh_min:

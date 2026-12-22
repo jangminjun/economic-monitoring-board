@@ -9,6 +9,7 @@ from . import analysis
 from .config import KIM_AVG_SINCE, KIM_CAP_M2_BUY, SPREAD_LEAD_MONTHS, US_HY_ALERT
 
 CRITICAL, WARNING, INFO, GOOD = "critical", "warning", "info", "good"
+KR, US = "한국", "미국"
 
 
 @dataclass
@@ -16,6 +17,7 @@ class Signal:
     level: str
     title: str
     detail: str
+    region: str = KR
 
 
 def _last(s: pd.Series | None):
@@ -52,7 +54,7 @@ def evaluate(d: dict) -> list[Signal]:
     us = d.get("us_t10y3m")
     v = _last(us)
     if v is not None and v < 0:
-        out.append(Signal(CRITICAL, "미국 장단기 금리차 역전", f"{v:+.2f}%p (10년 − 3개월, {us.index[-1]:%m/%d})"))
+        out.append(Signal(CRITICAL, "미국 장단기 금리차 역전", f"{v:+.2f}%p (10년 − 3개월, {us.index[-1]:%m/%d})", US))
 
     credit = d.get("credit_spread")
     if credit is not None and len(credit) > 250:
@@ -65,9 +67,9 @@ def evaluate(d: dict) -> list[Signal]:
     v = _last(hy)
     if v is not None:
         if v >= US_HY_ALERT:
-            out.append(Signal(CRITICAL, "미국 신용스프레드 경계 수준 돌파", f"{v:.2f}% (경계 {US_HY_ALERT}%)"))
+            out.append(Signal(CRITICAL, "미국 신용스프레드 경계 수준 돌파", f"{v:.2f}% (경계 {US_HY_ALERT}%)", US))
         elif v >= US_HY_ALERT - 0.5:
-            out.append(Signal(WARNING, "미국 신용스프레드 경계 수준 근접", f"{v:.2f}% (경계 {US_HY_ALERT}%)"))
+            out.append(Signal(WARNING, "미국 신용스프레드 경계 수준 근접", f"{v:.2f}% (경계 {US_HY_ALERT}%)", US))
 
     gap = d.get("kospi_gap")
     v = _last(gap)
