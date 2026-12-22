@@ -1,0 +1,515 @@
+"""경제 상황판 — 실행: streamlit run app.py"""
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+from dotenv import load_dotenv
+
+from board import analysis, cache, charts, ecos, exports, fred, oecd, signals, yahoo
+from board.config import (EXPORT_SECTORS, HP_LAMBDA, KIM_AVG_SINCE, KIM_CAP_M2_BUY, LEAD_CORR_SINCE, NSI_LEAD_RANGE,
+                          SERIES, SPREAD_LEAD_MONTHS, US_HY_ALERT)
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+st.set_page_config(page_title="경제 상황판", page_icon="📈", layout="wide")
+
+LEVEL_STYLE = {
+    signals.CRITICAL: ("🔴", st.error),
+    signals.WARNING: ("🟠", st.warning),
+    signals.INFO: ("🔵", st.info),
+    signals.GOOD: ("🟢", st.success),
+}
+
+
+# ---------------- 데이터 ----------------
+@st.cache_data(ttl=300, show_spinner="데이터를 불러오는 중…")
+def load_all(max_age_hours: float, token: int, force: bool) -> tuple[dict, dict]:
+    """token 은 '다시 받기'를 누를 때마다 바뀌어 캐시를 우회한다."""
+    raw, errors = {}, {}
+    for key, s in SERIES.items():
+        raw[key], err = ecos.load(s, max_age_hours, force)
+        if err:
+            errors[key] = err
+    for key in fred.SERIES:
+        raw[key], err = fred.load(key, max_age_hours, force)
+        if err:
+            errors[key] = err
+    for key in yahoo.SERIES:
+        raw[key], err = yahoo.load(key, max_age_hours, force)
+        if err:
+            errors[key] = err
+    for key in oecd.SERIES:
+        raw[key], err = oecd.load(key, max_age_hours, force)
+        if err:
+            errors[key] = err
+    return raw, errors
+
+
+def build(raw: dict) -> dict:
+    """원자료 → 화면에서 쓰는 가공 시계열."""
+    raw = {k: v for k, v in raw.items() if v is not None and not v.empty}  # 빈 시계열은 '없음'으로
+    d = dict(raw)
+    if "ktb_10y" in raw and "ktb_1y" in raw:
+        sp = analysis.spread(raw["ktb_10y"], raw["ktb_1y"])
+        if not sp.daily.empty:
+            d["kr_spread"] = sp
+            d["kr_spread_m"] = sp.monthly
+    if "corp_aa_3y" in raw and "ktb_3y" in raw:
+        cs = analysis.spread(raw["corp_aa_3y"], raw["ktb_3y"]).daily
+        if not cs.empty:
+            d["credit_spread"] = cs
+    if "nsi" in raw:
+        ma = analysis.nsi_ma3(raw["nsi"])
+        if not ma.empty:
+            d["nsi_ma3"] = ma
+            if "cli_cycle" in raw:
+                d["nsi_cli_diverge"] = analysis.divergence(ma, raw["cli_cycle"])
+    ex = exports.build_exports(raw.get("export_total"))
+    d["exports"] = ex
+    d["sector_exports"] = exports.build_sector_exports({name: raw.get(k) for k, name in EXPORT_SECTORS.items()})
+    if "kospi_close" in raw and not ex.empty:
+        try:  # 적정 코스피 계수는 지금 받은 데이터 전체로 추정한다
+            fit = analysis.fit_loglog(raw["kospi_close"], ex["daily_avg"])
+        except ValueError:
+            fit = None
+        if fit is not None:
+            fair = analysis.fair_kospi(ex["daily_avg"], fit.scale, fit.b)
+            g = analysis.gap(raw["kospi_close"], fair)
+            if not g.empty:
+                d["kospi_fit"], d["kospi_fair"], d["kospi_gap"] = fit, fair, g
+    build_kim(raw, d, ex)
+    return d
+
+
+def build_kim(raw: dict, d: dict, ex: pd.DataFrame) -> None:
+    """김영익 기준: HP 추세 이탈, 수출 증가율 3개월 평균, 시가총액/M2, 버핏지수."""
+    if "kospi_close" in raw:
+        # ECOS 월말 종가는 한 달 늦게 나오므로 이번 달은 Yahoo 최근 가격으로 이어 붙인다
+        kospi = analysis.extend_with(raw["kospi_close"], raw.get("kospi_yahoo"))
+        d["kospi_ext"] = kospi
+        if len(kospi) > 24:
+            d["kospi_hp"] = analysis.trend_gap(kospi, HP_LAMBDA)
+    if not ex.empty:
+        ma3 = analysis.yoy_ma3(ex["total"])
+        if not ma3.empty:
+            d["export_yoy_ma3"] = ma3
+    kospi = d.get("kospi_ext", pd.Series(dtype=float))
+    for key, other, fn in [("cap_m2", "m2_old", analysis.cap_to_m2), ("buffett", "gdp_nominal", analysis.buffett)]:
+        if "kospi_cap" in raw and other in raw:
+            ratio = fn(raw["kospi_cap"], raw[other])
+            if not ratio.empty:
+                d[key], d[f"{key}_est"] = analysis.estimate_latest(ratio, kospi)
+
+
+def missing(*names: str) -> None:
+    st.info("데이터가 없습니다: " + ", ".join(names) + ". 왼쪽 사이드바의 데이터 상태를 확인하세요.")
+
+
+# ---------------- 사이드바 ----------------
+with st.sidebar:
+    st.header("설정")
+    refresh_min = st.select_slider("화면 자동 새로고침", options=[0, 5, 10, 30, 60], value=10,
+                                   format_func=lambda m: "끄기" if m == 0 else f"{m}분마다")
+    max_age = st.select_slider("발표 확인 주기", options=[1, 3, 6, 12, 24], value=3,
+                               format_func=lambda h: f"{h}시간", help="캐시가 이 시간보다 오래되면 원본에서 다시 받습니다")
+    st.session_state.setdefault("token", 0)
+    force_now = st.button("지금 원본에서 다시 받기", width="stretch")
+    if force_now:
+        st.session_state.token += 1
+    if not ecos.api_key():
+        st.warning("ECOS_API_KEY가 없습니다. `.env` 파일에 한국은행 ECOS 인증키를 넣어 주세요. (README 참고)")
+
+raw, errors = load_all(max_age, st.session_state.token, force_now)
+d = build(raw)
+
+
+def reload():
+    """자동 새로고침 때 최신 데이터를 다시 읽는다 (캐시가 오래됐으면 원본에서 받음)."""
+    global raw, d
+    raw, _ = load_all(max_age, st.session_state.token, False)
+    d = build(raw)
+
+
+with st.sidebar:
+    st.subheader("데이터 상태")
+    rows = []
+    names = {**{k: s.name for k, s in SERIES.items()}, **{k: v[1] for k, v in fred.SERIES.items()},
+             **{k: v[1] for k, v in yahoo.SERIES.items()}, **{k: v[1] for k, v in oecd.SERIES.items()}}
+    for key, name in names.items():
+        s = raw.get(key)
+        age = cache.age_hours(key)
+        rows.append({"지표": name, "최근 시점": "-" if s is None or s.empty else f"{s.index[-1]:%Y-%m-%d}",
+                     "캐시": "-" if age is None else f"{age:.1f}시간 전"})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    for e in errors.values():
+        st.caption(f"⚠️ {e}")
+
+
+# ---------------- 본문 ----------------
+def header_and_signals():
+    st.title("경제 상황판")
+    st.caption(f"마지막 갱신 {datetime.now():%Y-%m-%d %H:%M:%S}")
+
+    cols = st.columns(7)
+    def metric(col, label, s, fmt, unit="", delta_fmt=None, when="%Y.%m"):
+        if s is None or len(s) == 0:
+            col.metric(label, "-")
+            return
+        delta = None
+        if delta_fmt and len(s) > 1:
+            delta = delta_fmt.format(s.iloc[-1] - s.iloc[-2])
+        col.metric(label, fmt.format(s.iloc[-1]) + unit, delta, help=f"기준: {s.index[-1]:{when}}")
+
+    metric(cols[0], "선행지수 순환변동치", d.get("cli_cycle"), "{:.1f}", delta_fmt="{:+.1f}")
+    metric(cols[1], "한국 금리차 10Y−1Y", d.get("kr_spread").daily if d.get("kr_spread") else None, "{:+.2f}", "%p",
+           "{:+.2f}", when="%Y-%m-%d")
+    metric(cols[2], "미국 금리차 10Y−3M", d.get("us_t10y3m"), "{:+.2f}", "%p", "{:+.2f}", when="%Y-%m-%d")
+    metric(cols[3], "한국 신용스프레드", d.get("credit_spread"), "{:.2f}", "%p", "{:+.3f}", when="%Y-%m-%d")
+    metric(cols[4], "미국 하이일드 스프레드", d.get("us_hy_oas"), "{:.2f}", "%", "{:+.2f}", when="%Y-%m-%d")
+    metric(cols[5], "뉴스심리 3개월 평균", d.get("nsi_ma3"), "{:.1f}", delta_fmt="{:+.1f}")
+    gap = d.get("kospi_gap")
+    metric(cols[6], "코스피 괴리율", None if gap is None else gap * 100, "{:+.1f}", "%", "{:+.1f}")
+
+    sigs = signals.evaluate(d)
+    if sigs:
+        for s in sigs:
+            icon, box = LEVEL_STYLE[s.level]
+            box(f"**{s.title}** — {s.detail}", icon=icon)
+    else:
+        st.success("현재 경보 없음", icon="🟢")
+
+
+def tab_cli():
+    cli = d.get("cli_cycle")
+    if cli is None:
+        return missing("선행지수 순환변동치")
+    n = analysis.streak(cli)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("최근값", f"{cli.iloc[-1]:.1f}", f"{cli.iloc[-1] - cli.iloc[-2]:+.1f}", help=f"{cli.index[-1]:%Y.%m}")
+    c2.metric("연속", f"{abs(n)}개월 {'상승' if n > 0 else '하락' if n < 0 else '보합'}")
+    c3.metric("100 대비", "위" if cli.iloc[-1] >= 100 else "아래")
+    since = st.slider("시작 연도", 2000, datetime.now().year, 2015, key="cli_since")
+    st.plotly_chart(charts.cli_chart(cli[cli.index >= str(since)]), width="stretch")
+
+
+def tab_exports():
+    ex = d["exports"]
+    if ex.empty:
+        return missing("수출금액 합계")
+    st.caption(f"한국은행 ECOS 성질별 수출입(관세청 통관 기준), 최근 {ex.index[-1]:%Y년 %m월}. "
+               "일평균 수출 = 월 수출액 ÷ 조업일수(평일 1, 토요일 0.5, 일·공휴일 0).")
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2015, key="ex_since"))
+    st.plotly_chart(charts.exports_chart(ex, since), width="stretch")
+    show = ex[["total", "workdays", "daily_avg"]].copy()
+    show.index = show.index.strftime("%Y-%m")
+    show.columns = ["월 수출액(억$)", "조업일수", "일평균(억$)"]
+    st.dataframe(show.iloc[::-1].style.format("{:,.1f}"), width="stretch")
+
+    st.subheader("섹터별 수출")
+    sec = d["sector_exports"]
+    if sec.empty:
+        return missing("섹터별 수출")
+    months = sorted(sec["month"].unique(), reverse=True)
+    m = st.selectbox("월", months, format_func=lambda t: pd.Timestamp(t).strftime("%Y-%m"))
+    st.plotly_chart(charts.sector_chart(sec, m), width="stretch")
+    st.caption("ECOS 성질별 분류 4개 섹터입니다. 막대 옆 숫자는 전년동월비, 비중은 4개 섹터 합계 대비입니다.")
+
+
+def tab_spread():
+    sp, cli, gdp = d.get("kr_spread"), d.get("cli_cycle"), d.get("gdp_yoy")
+    if sp is None:
+        return missing("국고채 1년·10년")
+    st.caption(f"금리차 = 국고채 10년 − 1년. 진행 중인 달은 {sp.last_date:%Y년 %m월 %d일}까지의 평균입니다.")
+    since = str(st.slider("시작 연도", 2001, datetime.now().year, 2015, key="sp_since"))
+    if cli is not None:
+        lead = st.slider("금리차를 몇 개월 앞당겨 겹쳐 볼까요", 0, 12, SPREAD_LEAD_MONTHS)
+        st.plotly_chart(charts.spread_vs_cli(sp.monthly, cli, since, lead), width="stretch")
+        corr = analysis.lead_correlation(sp.monthly, cli, range(0, 13), LEAD_CORR_SINCE)
+        best = corr.loc[corr["corr"].idxmax()]
+        st.markdown(f"**선행 시차별 상관계수** ({LEAD_CORR_SINCE[:4]}년 이후) — 가장 높은 시차: "
+                    f"**{int(best['lag'])}개월** (상관계수 {best['corr']:.2f}). 기준으로 쓰는 시차: {SPREAD_LEAD_MONTHS}개월")
+        st.plotly_chart(charts.lead_corr_chart(corr, "개월", {SPREAD_LEAD_MONTHS}), width="stretch")
+    if gdp is not None:
+        st.subheader("장단기 금리차로 경제성장률 예상")
+        spq = analysis.to_quarter(sp.daily)
+        st.plotly_chart(charts.spread_vs_gdp(spq, gdp, "2008"), width="stretch")
+        corr_q = analysis.lead_correlation(spq, gdp, range(0, 7), LEAD_CORR_SINCE)
+        row = corr_q.loc[corr_q["corr"].idxmax()]
+        st.caption(f"상관이 가장 높은 시차: 금리차가 **{int(row['lag'])}분기** 앞설 때 상관계수 {row['corr']:.2f} "
+                   f"({LEAD_CORR_SINCE[:4]}년 이후, 분기 {int(row['n'])}개)")
+
+
+def tab_nsi():
+    nsi, cli = d.get("nsi_ma3"), d.get("cli_cycle")
+    if nsi is None or cli is None:
+        return missing("뉴스심리지수", "선행지수 순환변동치")
+    corr = analysis.lead_correlation(nsi, cli, range(0, 7), LEAD_CORR_SINCE)
+    best = int(corr.loc[corr["corr"].idxmax(), "lag"])
+    lo, hi = NSI_LEAD_RANGE
+    c1, c2 = st.columns([1, 2])
+    lead = c1.slider("뉴스심리지수를 앞당길 개월 수", 0, 6, min(max(best, lo), hi))
+    since = str(c2.slider("시작 연도", 2005, datetime.now().year, 2015, key="nsi_since"))
+    st.plotly_chart(charts.nsi_vs_cli(nsi, cli, lead, since, d["nsi_cli_diverge"]), width="stretch")
+    st.caption("두 지표는 움직이는 폭이 달라서 표준화(z-score)해 한 축에 그렸습니다. 회색 띠는 전월 대비 방향이 엇갈린 달입니다. "
+               "마우스를 올리면 원래 값이 보입니다.")
+    st.markdown(f"**선행 시차별 상관계수** — 가장 높은 시차: **{best}개월** (상관계수 {corr['corr'].max():.2f}). "
+                f"기준 범위: {lo}~{hi}개월")
+    st.plotly_chart(charts.lead_corr_chart(corr, "개월", set(range(lo, hi + 1))), width="stretch")
+
+
+def tab_kospi():
+    kospi, ex = d.get("kospi_close"), d["exports"]
+    if kospi is None or ex.empty:
+        return missing(*(["코스피 월말 종가"] if kospi is None else []), *(["일평균 수출"] if ex.empty else []))
+
+    fit, fair, gap = d.get("kospi_fit"), d.get("kospi_fair"), d.get("kospi_gap")
+    if fit is None or gap is None:
+        return st.info("코스피와 수출 데이터가 겹치는 달이 부족해 모델을 추정할 수 없습니다.")
+    scale, b, std = fit.scale, fit.b, fit.resid_std
+    k0m, k1m = gap.index[0], gap.index[-1]
+    st.markdown(f"적정 코스피 **K̂ = {scale:.2f} × E^{b:.3f}**  ·  괴리율 G = K / K̂ − 1  ·  표준편차 {std:.1%}")
+    st.caption(f"ln K = a + b ln E 를 지금 받은 데이터 전체({k0m:%Y.%m}~{k1m:%Y.%m}, {fit.n}개월)로 추정했습니다. "
+               f"R² = {fit.r2:.3f}. 새 달이 발표되면 계수도 다시 계산됩니다.")
+    months = list(gap.index)
+    default_start = max(0, len(months) - 11)
+    start, end = st.select_slider("기간", options=months, value=(months[default_start], months[-1]),
+                                  format_func=lambda t: t.strftime("%Y.%m"))
+    g = gap[(gap.index >= start) & (gap.index <= end)]
+
+    left, right = st.columns([3, 1])
+    with left:
+        st.plotly_chart(charts.kospi_fair_chart(kospi, fair, g, ex["daily_avg"]), width="stretch")
+    with right:
+        k0, k1 = kospi.get(start), kospi.get(end)
+        f0, f1 = fair.get(start), fair.get(end)
+        st.metric(f"코스피 {start:%y.%m} → {end:%y.%m}", f"{k1 / k0 - 1:+.0%}", f"{k0:,.0f} → {k1:,.0f}", delta_color="off")
+        st.metric("적정 코스피", f"{f1 / f0 - 1:+.0%}", f"{f0:,.0f} → {f1:,.0f}", delta_color="off")
+        st.metric("괴리율", f"{g.iloc[0]:+.0%} → {g.iloc[-1]:+.0%}",
+                  "고평가" if g.iloc[-1] > std else "저평가" if g.iloc[-1] < -std else "정상 범위", delta_color="off")
+        st.divider()
+        st.markdown("**다음 달 시뮬레이션**")
+        e_next = st.number_input("일평균 수출 가정 (억 달러)", min_value=1.0, value=float(ex["daily_avg"].dropna().iloc[-1]), step=0.5)
+        st.metric("적정 코스피", f"{scale * e_next ** b:,.0f}")
+
+    table = pd.DataFrame({"코스피": kospi, "적정": fair, "괴리율": gap, "일평균 수출": ex["daily_avg"]}).loc[g.index]
+    table.index = table.index.strftime("%Y-%m")
+    st.dataframe(table.iloc[::-1].style.format({"코스피": "{:,.2f}", "적정": "{:,.0f}", "괴리율": "{:+.1%}", "일평균 수출": "{:.1f}"}),
+                 width="stretch")
+
+
+def tab_us_spread():
+    us = d.get("us_t10y3m")
+    if us is None:
+        return missing("미국 10년 − 3개월")
+    since = str(st.slider("시작 연도", 1990, datetime.now().year, 2015, key="us_since"))
+    kr = d.get("kr_spread_m")
+    st.plotly_chart(charts.us_spread_chart(us, kr, since), width="stretch")
+    st.caption("붉은 띠는 미국 금리차가 0%p 아래로 역전된 구간입니다.")
+
+
+def tab_credit():
+    st.subheader("한국: 회사채 3년 AA− − 국고채 3년")
+    cs = d.get("credit_spread")
+    if cs is None:
+        missing("회사채 3년 AA−, 국고채 3년")
+    else:
+        since = str(st.slider("시작 연도", 2000, datetime.now().year, 2015, key="cs_since"))
+        st.plotly_chart(charts.credit_spread_chart(cs, since), width="stretch")
+        st.caption("회색 띠는 2000년 이후 장기 평균 ±1 표준편차입니다.")
+    st.subheader("미국: 하이일드 신용스프레드 (ICE BofA OAS)")
+    hy = d.get("us_hy_oas")
+    if hy is None:
+        return missing("미국 하이일드 스프레드")
+    st.plotly_chart(charts.us_hy_chart(hy, US_HY_ALERT), width="stretch")
+    st.caption(f"경계 수준은 장기 평균 {US_HY_ALERT}%입니다. FRED는 이 지표를 최근 3년치만 제공합니다.")
+
+
+def tab_rates():
+    ktb3, base = d.get("ktb_3y"), d.get("base_rate")
+    if ktb3 is None or base is None:
+        return missing(*(["국고채 3년"] if ktb3 is None else []), *(["기준금리"] if base is None else []))
+    market_m, base_m = analysis.to_month(ktb3), analysis.to_month(base)
+    if len(market_m) < 24 or len(base_m) < 24:
+        return st.info("비교하려면 2년 이상의 월별 데이터가 필요합니다.")
+    trend = analysis.exp_trend(market_m[market_m.index >= "2001-01"], extend_months=24)
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2001, key="rate_since"))
+    st.plotly_chart(charts.market_vs_base_chart(market_m, base_m, trend, since), width="stretch")
+    st.caption("파란 점선은 2001년 이후 국고채 3년 월평균에 맞춘 지수 추세선이고, 끝의 점선은 2년 연장한 것입니다.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        corr_all = analysis.lead_correlation(market_m, base_m, range(0, 13), "2000-01")
+        corr_15 = analysis.lead_correlation(market_m, base_m, range(0, 13), LEAD_CORR_SINCE)
+        b_all = corr_all.loc[corr_all["corr"].idxmax()]
+        b_15 = corr_15.loc[corr_15["corr"].idxmax()]
+        st.markdown("**국고채 3년이 기준금리에 앞서는 시차**")
+        st.markdown(f"- 2000년 이후: **{int(b_all['lag'])}개월** 선행 (상관계수 {b_all['corr']:.2f})\n"
+                    f"- 2015년 이후: **{int(b_15['lag'])}개월** 선행 (상관계수 {b_15['corr']:.2f})")
+        st.plotly_chart(charts.lead_corr_chart(corr_15, "개월", {int(b_15["lag"])}), width="stretch")
+        st.caption("막대는 2015년 이후 기준입니다.")
+    with c2:
+        end = f"{min(base_m.index[-1], market_m.index[-1]):%Y-%m}"
+        lv = analysis.level_comparison(market_m, base_m, "2000-01", end)
+        st.markdown(f"**평균 수준 비교** (2000.01 ~ {end.replace('-', '.')}, {lv['n']}개월)")
+        st.metric("국고채 3년 평균", f"{lv['market']:.2f}%")
+        st.metric("기준금리 평균", f"{lv['base']:.2f}%")
+        st.metric("차이 / 비율", f"{lv['diff']:+.2f}%p", f"{lv['ratio']:.2f}배", delta_color="off")
+        gap_now = market_m.iloc[-1] - base_m.iloc[-1]
+        st.metric("현재 차이", f"{gap_now:+.2f}%p", f"평균 대비 {gap_now - lv['diff']:+.2f}%p", delta_color="off",
+                  help=f"{market_m.index[-1]:%Y.%m} 월평균 기준")
+
+
+def rate_vs_stock(prefix: str, rate_m: pd.Series, stock: pd.Series, rate_name: str, stock_name: str,
+                  max_lag: int):
+    """금리와 주가: 원 시계열, 시차별 상관계수, 금리 역수를 앞으로 이동한 선행 그래프."""
+    since = str(st.slider("시작 연도", 2001, datetime.now().year, 2001, key=f"{prefix}_since"))
+    st.plotly_chart(charts.rate_vs_stock_chart(rate_m, stock, since, stock_name, rate_name), width="stretch")
+    st.caption(f"{rate_name} 금리와 {stock_name}를 같은 시점끼리 겹쳤습니다. 단위가 달라 표준화(z-score)해 한 축에 그렸고, "
+               "마우스를 올리면 원래 값이 보입니다.")
+
+    corr = analysis.lead_correlation(rate_m, stock, range(0, max_lag + 1), "2000-01")
+    same = corr.set_index("lag").loc[0]
+    best = corr.loc[corr["corr"].idxmin()]  # 음의 상관이 가장 강한 시차
+    cols = st.columns(2)
+    cols[0].metric("같은 달 상관계수", f"{same['corr']:.2f}", help=f"2000년 이후 {int(same['n'])}개월")
+    cols[1].metric("금리가 앞서는 시차", f"{int(best['lag'])}개월", f"상관계수 {best['corr']:.2f}", delta_color="off")
+    st.markdown(f"**{rate_name} 금리를 앞당겼을 때 {stock_name}와의 상관계수** "
+                "(2000년 이후, 음수일수록 금리가 오르면 주가가 내리는 관계)")
+    st.plotly_chart(charts.lead_corr_chart(corr, "개월", {int(best["lag"])}), width="stretch")
+
+    st.subheader("금리 선행성과 주가")
+    inv = analysis.inverse_rate(rate_m)
+    shift = st.slider("금리 역수를 몇 개월 앞으로 이동할까요", 0, max_lag, int(best["lag"]), key=f"{prefix}_shift",
+                      help="기본값은 위에서 계산한, 음의 상관이 가장 강한 시차입니다")
+    st.plotly_chart(charts.inverse_rate_lead_chart(inv, stock, shift, since, stock_name, rate_name), width="stretch")
+    st.caption(f"{rate_name} 금리의 역수×100을 {shift}개월 앞으로 옮겨 {stock_name}와 겹쳤습니다. "
+               "금리가 내리면 역수가 올라 주가와 같은 방향이 됩니다. "
+               "둘은 단위가 달라 표준화(z-score)해 한 축에 그렸고, 마우스를 올리면 원래 값이 보입니다. "
+               f"점선과 회색 구간은 {stock_name} 마지막 달 이후로, 이동한 금리 역수가 미리 보여 주는 부분입니다.")
+
+
+def tab_rate_stock():
+    kr, us = st.tabs(["한국 (국고채 10년 vs 코스피)", "미국 (국채 10년 vs S&P500)"])
+    with kr:
+        ktb10, kospi = d.get("ktb_10y"), d.get("kospi_close")
+        if ktb10 is None or kospi is None:
+            missing(*(["국고채 10년"] if ktb10 is None else []), *(["코스피 월말 종가"] if kospi is None else []))
+        else:
+            rate_vs_stock("rk", analysis.to_month(ktb10), kospi, "국고채 10년", "코스피", 18)
+    with us:
+        gs10, spx = d.get("us_gs10"), d.get("sp500")
+        if gs10 is None or spx is None:
+            missing(*(["미국 국채 10년"] if gs10 is None else []), *(["S&P500"] if spx is None else []))
+        else:
+            rate_vs_stock("ru", gs10, spx, "미국 국채 10년", "S&P500", 72)
+
+
+def tab_kim():
+    st.caption("김영익 교수가 코스피의 방향과 수준을 볼 때 쓰는 기준입니다. 방향은 선행지수로, 수준은 일평균 수출(「적정 코스피」 탭), "
+               "HP 필터 추세 이탈, 시가총액 비율로 봅니다. 원칙: 선행지수가 내리는 동안 코스피는 추세적으로 오르기 어렵습니다.")
+    since = str(st.slider("시작 연도", 2001, datetime.now().year, 2010, key="kim_since"))
+
+    st.subheader("① 방향: OECD 한국 경기선행지수")
+    ok, g20, cli = d.get("oecd_cli_kor"), d.get("oecd_cli_g20"), d.get("cli_cycle")
+    if ok is None:
+        missing("OECD 한국 선행지수")
+    else:
+        n = analysis.streak(ok)
+        peak = ok[ok.index >= ok.index[-1] - pd.DateOffset(months=24)].idxmax()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("OECD 한국 선행지수", f"{ok.iloc[-1]:.2f}", f"{ok.iloc[-1] - ok.iloc[-2]:+.2f}", help=f"{ok.index[-1]:%Y.%m}")
+        c2.metric("연속", f"{abs(n)}개월 {'상승' if n > 0 else '하락' if n < 0 else '보합'}")
+        c3.metric("최근 2년 고점", f"{peak:%Y.%m}", f"{ok.loc[peak]:.2f}", delta_color="off")
+        st.plotly_chart(charts.oecd_direction_chart(ok, g20, cli, d.get("kospi_ext"), since), width="stretch")
+        if cli is not None:
+            corr = analysis.lead_correlation(ok, cli, range(0, 7), LEAD_CORR_SINCE)
+            best = corr.loc[corr["corr"].idxmax()]
+            st.caption(f"OECD 한국 선행지수는 국가데이터처 순환변동치보다 약 20일 먼저 발표됩니다. "
+                       f"{LEAD_CORR_SINCE[:4]}년 이후 상관이 가장 높은 시차는 **{int(best['lag'])}개월** "
+                       f"(상관계수 {best['corr']:.2f})입니다. 김영익 기준은 약 1개월입니다.")
+
+    st.subheader("② 수출 증가율 3개월 이동평균")
+    ma3 = d.get("export_yoy_ma3")
+    if ma3 is None:
+        missing("수출금액 합계")
+    else:
+        lead_default = 2
+        if ok is not None:
+            corr = analysis.lead_correlation(ok, ma3, range(0, 7), LEAD_CORR_SINCE)
+            lead_default = int(corr.loc[corr["corr"].idxmax(), "lag"])
+        lead = st.slider("OECD 한국 선행지수를 몇 개월 앞당겨 겹쳐 볼까요", 0, 6, lead_default, key="kim_ex_lead")
+        st.plotly_chart(charts.export_ma3_chart(ma3, ok, lead, since), width="stretch")
+        recent = ma3[ma3.index >= ma3.index[-1] - pd.DateOffset(months=12)]
+        msg = f"최근 12개월 중 3개월 평균 증가율의 고점은 **{recent.idxmax():%Y.%m} ({recent.max():+.1f}%)**, " \
+              f"최근 {ma3.index[-1]:%Y.%m}은 {ma3.iloc[-1]:+.1f}%입니다."
+        if ok is not None:
+            msg += f" 상관이 가장 높은 시차: OECD 선행지수가 **{lead_default}개월** 앞섬 (김영익 기준 약 2개월)."
+        st.caption(msg)
+
+    st.subheader("③ 코스피 HP 필터 추세 이탈률")
+    hp = d.get("kospi_hp")
+    if hp is None:
+        missing("코스피 월말 종가")
+    else:
+        std, v = hp["gap"].std(), hp["gap"].iloc[-1]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("현재 추세 이탈률", f"{v:+.1%}", "위로 크게 이탈 (비중 축소)" if v > std else
+                  "아래로 크게 이탈 (반등 여지)" if v < -std else "정상 범위", delta_color="off", help=f"{hp.index[-1]:%Y.%m}")
+        c2.metric("최대 상방 이탈", f"{hp['gap'].max():+.1%}", f"{hp['gap'].idxmax():%Y.%m}", delta_color="off")
+        c3.metric("±1 표준편차", f"{std:.1%}")
+        st.plotly_chart(charts.hp_gap_chart(hp, since), width="stretch")
+        last_src = "Yahoo ^KS11 최근 가격" if "kospi_yahoo" in d and hp.index[-1] > d["kospi_close"].index[-1] else "ECOS 월말 종가"
+        st.caption(f"월간 코스피({hp.index[0]:%Y.%m}~)에 HP 필터(λ = {HP_LAMBDA:,})를 적용했습니다. 마지막 달은 {last_src}입니다. "
+                   "추세에서 위로 크게 벗어나면 주식 비중을 줄이고, 아래로 크게 벗어나면 반등할 수 있다고 봅니다. "
+                   "HP 추세는 끝부분이 새 데이터에 따라 바뀌고, 김영익 교수는 1986년부터 계산하므로 값이 조금 다를 수 있습니다.")
+
+    st.subheader("④ 밸류에이션: 시가총액 / M2, 버핏지수")
+    c1, c2 = st.columns(2)
+    with c1:
+        cm = d.get("cap_m2")
+        if cm is None:
+            missing("코스피 시가총액", "구 M2")
+        else:
+            est = d.get("cap_m2_est")
+            avg = analysis.long_average(cm, KIM_AVG_SINCE)
+            st.markdown("**코스피 시가총액 / 구M2** (구M2 = 신M2 + 수익증권)")
+            st.metric("현재" + (" (추정)" if est is not None else ""), f"{cm.iloc[-1]:.1f}%",
+                      f"평균 {avg:.1f}% · 매수 기준 {KIM_CAP_M2_BUY:.0f}%", delta_color="off", help=f"{cm.index[-1]:%Y.%m}")
+            st.plotly_chart(charts.ratio_chart(cm, avg, since, "시가총액/M2", est, buy=KIM_CAP_M2_BUY), width="stretch")
+            st.caption(f"과거 평균은 {KIM_AVG_SINCE[:4]}년부터 작년 말까지입니다. 김영익 기준: 이 비율이 **{KIM_CAP_M2_BUY:.0f}% 근처나 그 아래**로 "
+                       "내려오면 본격적으로 주식을 사도 되는 시기로 봅니다."
+                       + (f" 마지막 점({est:%Y.%m})은 M2를 직전 달 그대로 두고 코스피 변화율만 반영한 추정치입니다." if est is not None else ""))
+    with c2:
+        bf = d.get("buffett")
+        if bf is None:
+            missing("코스피 시가총액", "명목 GDP")
+        else:
+            est = d.get("buffett_est")
+            avg = analysis.long_average(bf, KIM_AVG_SINCE)
+            st.markdown("**버핏지수** (코스피 시가총액 / 명목 GDP)")
+            st.metric("현재" + (" (추정)" if est is not None else ""), f"{bf.iloc[-1]:.0f}%", f"평균 {avg:.0f}%",
+                      delta_color="off", help=f"{bf.index[-1]:%Y.%m}")
+            st.plotly_chart(charts.ratio_chart(bf, avg, since, "버핏지수", est, std=bf.std()), width="stretch")
+            st.caption("명목 GDP는 가장 최근 4개 분기의 합입니다. 회색 띠는 과거 평균 ±1 표준편차입니다."
+                       + (f" 마지막 점({est:%Y.%m})은 코스피 변화율만 반영한 추정치입니다." if est is not None else ""))
+
+
+def body():
+    reload()
+    header_and_signals()
+    tabs = st.tabs(["선행지수", "수출", "장단기 금리차", "뉴스심리 vs 선행지수", "적정 코스피", "미국 금리차", "신용스프레드", "시장금리 vs 기준금리", "금리 vs 주가", "김영익 기준"])
+    for tab, fn in zip(tabs, [tab_cli, tab_exports, tab_spread, tab_nsi, tab_kospi, tab_us_spread, tab_credit, tab_rates,
+                              tab_rate_stock, tab_kim]):
+        with tab:
+            try:
+                fn()
+            except Exception as e:  # 한 탭이 실패해도 나머지 상황판은 계속 보이게
+                st.error(f"이 탭을 그리는 중 오류가 났습니다: {e}")
+
+
+if refresh_min:
+    st.fragment(run_every=f"{refresh_min}m")(body)()
+else:
+    body()
