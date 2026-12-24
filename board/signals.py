@@ -91,7 +91,7 @@ def evaluate(d: dict) -> list[Signal]:
 
 
 def kim_signals(d: dict) -> list[Signal]:
-    """김영익 교수 기준: 방향(OECD 선행지수), 수출 정점, HP 추세 이탈, 시가총액 비율."""
+    """방향(OECD 선행지수), 수출 정점, HP 추세 이탈, 시가총액 비율."""
     out: list[Signal] = []
 
     oecd = d.get("oecd_cli_kor")
@@ -100,7 +100,7 @@ def kim_signals(d: dict) -> list[Signal]:
         when = f"{oecd.index[-1]:%Y.%m} {oecd.iloc[-1]:.1f}"
         if n <= -2:
             out.append(Signal(WARNING, f"OECD 한국 선행지수 {abs(n)}개월 연속 하락 → 코스피 추세 상승 어려움",
-                              f"{when}. 선행지수가 내리는 동안의 반등은 일시적일 가능성이 큽니다 (김영익 기준)"))
+                              f"{when}. 선행지수가 내리는 동안의 반등은 일시적일 가능성이 큽니다"))
         elif n >= 2:
             out.append(Signal(GOOD, f"OECD 한국 선행지수 {n}개월 연속 상승", when))
 
@@ -124,7 +124,7 @@ def kim_signals(d: dict) -> list[Signal]:
         avg, v = analysis.long_average(cm, KIM_AVG_SINCE), cm.iloc[-1]
         if v <= KIM_CAP_M2_BUY:
             out.append(Signal(GOOD, "시가총액/M2 비율 60% 이하 → 본격 매수 구간",
-                              f"{v:.1f}% (김영익 기준 {KIM_CAP_M2_BUY:.0f}%, 과거 평균 {avg:.1f}%)"))
+                              f"{v:.1f}% (매수 기준 {KIM_CAP_M2_BUY:.0f}%, 과거 평균 {avg:.1f}%)"))
         elif v > avg:
             out.append(Signal(INFO, "시가총액/M2 비율 과거 평균 위",
                               f"{v:.1f}% (평균 {avg:.1f}%, 매수 기준 {KIM_CAP_M2_BUY:.0f}%)"))
@@ -133,5 +133,5 @@ def kim_signals(d: dict) -> list[Signal]:
     if bf is not None and len(bf) > 12:
         avg, std, v = analysis.long_average(bf, KIM_AVG_SINCE), bf.std(), bf.iloc[-1]
         if v > avg + std:
-            out.append(Signal(WARNING, "버핏지수 고평가 구간", f"{v:.0f}% (평균 {avg:.0f}% + 1σ 초과)"))
+            out.append(Signal(WARNING, "버핏지수(코스피 시가총액 / 명목 GDP) 고평가 구간", f"{v:.0f}% (평균 {avg:.0f}% + 1σ 초과)"))
     return out

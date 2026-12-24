@@ -146,7 +146,7 @@ def fit_loglog(kospi: pd.Series, daily_export: pd.Series) -> OlsResult:
     return OlsResult(a=float(a), b=float(b), r2=float(r2), n=len(df), resid_std=float(gaps.std(ddof=1)))
 
 
-# ---------- 11. 김영익 기준 ----------
+# ---------- 11~14. OECD 선행지수, 수출 증가율, HP 추세, 시가총액 비율 ----------
 def extend_with(base: pd.Series, recent: pd.Series | None) -> pd.Series:
     """base 의 마지막 달 뒤로 recent 의 값을 이어 붙인다 (예: ECOS 월말 코스피 + 이번 달 Yahoo 가격)."""
     if recent is None or recent.empty or base.empty:

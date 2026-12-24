@@ -29,7 +29,16 @@ copy .env.example .env
   - 캐시가 사이드바의 "발표 확인 주기"(기본 3시간)보다 오래되면 원본에서 다시 받습니다.
   - 받기에 실패하면 마지막 캐시를 그대로 씁니다.
 - 화면은 "화면 자동 새로고침" 주기(기본 10분)마다 다시 그려집니다.
-- 맨 위 경보는 [board/signals.py](board/signals.py)의 규칙으로 만듭니다. 예: 금리차 역전, 미국 하이일드 스프레드 5.2% 돌파, 코스피 괴리율이 ±1 표준편차(데이터로 계산) 초과, OECD 선행지수 연속 하락, 시가총액/M2 60% 이하(김영익 기준).
+- 맨 위 경보는 [board/signals.py](board/signals.py)의 규칙으로 만듭니다. 예: 금리차 역전, 미국 하이일드 스프레드 5.2% 돌파, 코스피 괴리율이 ±1 표준편차(데이터로 계산) 초과, OECD 선행지수 연속 하락, 시가총액/M2 60% 이하.
+
+## 그래프 내보내기
+
+사이드바의 **전체 그래프 캡처**를 누르면, 지금 화면에 그려진 모든 그래프를 이미지로 만듭니다.
+
+- 각 탭에서 고른 기간·시차가 그대로 반영됩니다. 그래프마다 위에 탭 경로(예: 한국 › 적정 코스피 › HP 추세 이탈)를 제목으로 넣습니다.
+- 다 만들어지면 **PDF**(그래프 한 장이 한 쪽) 또는 **PNG(ZIP)** 로 받을 수 있습니다. 25개 기준 20초 안팎 걸립니다.
+- 이미지는 `kaleido` 패키지가 PC에 설치된 Chrome 또는 Edge로 그립니다.
+- 이미 만든 가상환경에서는 `.venv\Scripts\python -m pip install -r requirements.txt`로 `kaleido`를 한 번 설치해야 합니다.
 
 ## 데이터
 
@@ -51,3 +60,4 @@ copy .env.example .env
 | [board/exports.py](board/exports.py) | 수출(ECOS) 가공, 조업일수 |
 | [board/charts.py](board/charts.py) | Plotly 차트 |
 | [board/signals.py](board/signals.py) | 경보 규칙 |
+| [board/export.py](board/export.py) | 그래프를 PDF·PNG(ZIP)로 내보내기 |

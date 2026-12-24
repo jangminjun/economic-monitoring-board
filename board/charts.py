@@ -267,7 +267,7 @@ def sector_chart(sec: pd.DataFrame, month: pd.Timestamp) -> go.Figure:
     return _layout(fig, max(260, 34 * len(cur) + 60))
 
 
-# ---------- 11. 김영익 기준 ----------
+# ---------- 11~14. OECD 선행지수, 수출 증가율, HP 추세, 시가총액 비율 ----------
 def oecd_direction_chart(oecd_kor: pd.Series, oecd_g20: pd.Series | None, cli: pd.Series | None,
                          kospi: pd.Series | None, since: str) -> go.Figure:
     """위: OECD 한국·G20 선행지수와 국가데이터처 순환변동치 (모두 100 기준) / 아래: 코스피."""

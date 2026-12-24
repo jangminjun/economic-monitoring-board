@@ -170,7 +170,7 @@ def test_yahoo_parse_keeps_last_price_per_month():
     assert s.tolist() == [7344.7, 7196.6]
 
 
-# ---------- 김영익 기준 ----------
+# ---------- OECD 선행지수, 수출 증가율, HP 추세, 시가총액 비율 ----------
 def test_hp_filter_keeps_linear_trend():
     s = monthly(100 + 2.0 * np.arange(60))
     assert analysis.hp_filter(s, 14_400).to_numpy() == pytest.approx(s.to_numpy())
@@ -248,3 +248,28 @@ def test_signals_are_tagged_by_region():
     regions = {s.title: s.region for s in signals.evaluate(d)}
     assert regions["미국 신용스프레드 경계 수준 돌파"] == signals.US
     assert regions["한국 장단기 금리차 역전"] == signals.KR
+
+
+# ---------- 그래프 내보내기 ----------
+def test_export_numbering_names_and_files():
+    import io
+    import zipfile
+
+    import plotly.graph_objects as go
+    from PIL import Image
+
+    from board import export
+    fig = go.Figure()
+    charts = export.number_duplicates([export.Chart(("한국", "장단기 금리차"), fig),
+                                       export.Chart(("한국", "장단기 금리차"), fig),
+                                       export.Chart(("미국", "신용스프레드"), fig)])
+    assert [c.title for c in charts] == ["한국 › 장단기 금리차 (1)", "한국 › 장단기 금리차 (2)", "미국 › 신용스프레드"]
+    assert export.safe_name("한국 › 시가총액 / M2") == "한국_시가총액M2"
+    assert export.for_export(charts[0]).layout.title.text == "한국 › 장단기 금리차 (1)"
+
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 10), "white").save(buf, format="PNG")
+    pngs = [buf.getvalue()] * 3
+    assert export.to_pdf(pngs).startswith(b"%PDF")
+    names = zipfile.ZipFile(io.BytesIO(export.to_zip(charts, pngs))).namelist()
+    assert names[0] == "01_한국_장단기금리차(1).png" and len(names) == 3
