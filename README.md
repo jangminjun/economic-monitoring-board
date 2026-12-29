@@ -1,6 +1,6 @@
 # 경제 상황판
 
-한국·미국 경기 선행 지표를 한 화면에서 모니터링하는 Streamlit 앱입니다. 추적 지표와 계산 방법은 [INDICATORS.md](INDICATORS.md)에 있습니다.
+한국·미국 경기 선행 지표와 금 적정가를 한 화면에서 모니터링하는 Streamlit 앱입니다. 추적 지표와 계산 방법은 [INDICATORS.md](INDICATORS.md)에 있습니다.
 
 ## 처음 설정
 
@@ -29,7 +29,7 @@ copy .env.example .env
   - 캐시가 사이드바의 "발표 확인 주기"(기본 3시간)보다 오래되면 원본에서 다시 받습니다.
   - 받기에 실패하면 마지막 캐시를 그대로 씁니다.
 - 화면은 "화면 자동 새로고침" 주기(기본 10분)마다 다시 그려집니다.
-- 맨 위 경보는 [board/signals.py](board/signals.py)의 규칙으로 만듭니다. 예: 금리차 역전, 미국 하이일드 스프레드 5.2% 돌파, 코스피 괴리율이 ±1 표준편차(데이터로 계산) 초과, OECD 선행지수 연속 하락, 시가총액/M2 60% 이하.
+- 맨 위 경보는 [board/signals.py](board/signals.py)의 규칙으로 만듭니다. 예: 금리차 역전, 미국 하이일드 스프레드 5.2% 돌파, 코스피 괴리율이 ±1 표준편차(데이터로 계산) 초과, OECD 선행지수 연속 하락, 시가총액/M2 60% 이하, 금 괴리율 +20% 초과.
 
 ## 그래프 내보내기
 
@@ -61,3 +61,4 @@ copy .env.example .env
 | [board/charts.py](board/charts.py) | Plotly 차트 |
 | [board/signals.py](board/signals.py) | 경보 규칙 |
 | [board/export.py](board/export.py) | 그래프를 PDF·PNG(ZIP)로 내보내기 |
+| [board/gold.py](board/gold.py) | 금 적정가 (CPI·달러·10년물 모델 2종)와 괴리율 |

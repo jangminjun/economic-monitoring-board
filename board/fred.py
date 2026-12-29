@@ -19,6 +19,7 @@ API_URL = "https://api.stlouisfed.org/fred/series/observations"
 SERIES = {
     "us_t10y3m": ("T10Y3M", "미국 장단기 금리차 (10년 − 3개월)"),
     "us_gs10": ("GS10", "미국 국채 10년 금리 (월평균)"),
+    "us_cpi": ("CPIAUCSL", "미국 소비자물가지수 (CPI, 계절조정)"),
     # FRED는 ICE 데이터 정책 때문에 최근 3년치만 제공한다
     "us_hy_oas": ("BAMLH0A0HYM2", "미국 하이일드 신용스프레드 (ICE BofA OAS)"),
 }

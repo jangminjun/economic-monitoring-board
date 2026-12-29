@@ -352,3 +352,48 @@ def ratio_chart(s: pd.Series, avg: float, since: str, name: str, est_from: pd.Ti
                                  marker=dict(size=[0, 9], symbol="circle-open"), hovertemplate="%{y:.1f}%"))
     fig.update_yaxes(ticksuffix="%")
     return _layout(fig, 400)
+
+
+# ---------- 금 적정가 ----------
+GOLD = "#c99700"  # 금색 (팔레트 노랑보다 약간 어둡게, 흰 배경 대비용)
+
+
+def gold_fair_chart(m: pd.DataFrame, since: str) -> go.Figure:
+    """위: 금 월평균, 두 모델 적정가와 그 사이 범위 / 아래: 괴리율과 배지 경계선."""
+    m = m[m.index >= since]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.07, row_heights=[0.62, 0.38],
+                        subplot_titles=("금 월평균과 모델 적정가 (달러/온스)", "괴리율"))
+    fig.add_trace(go.Scatter(x=m.index, y=m["fair_low"], mode="lines", line=dict(width=0), showlegend=False,
+                             hoverinfo="skip"), 1, 1)
+    fig.add_trace(go.Scatter(x=m.index, y=m["fair_high"], mode="lines", line=dict(width=0), name="두 모델의 범위",
+                             fill="tonexty", fillcolor="rgba(37,125,224,0.15)", hoverinfo="skip"), 1, 1)
+    fig.add_trace(_line(m.index, m["fair_video"], "적정가 (영상식)", BLUE, hovertemplate="$%{y:,.0f}"), 1, 1)
+    fig.add_trace(go.Scatter(x=m.index, y=m["fair_ols"], name="적정가 (2000~2023 고정 OLS)", mode="lines",
+                             line=dict(color=BLUE, width=2, dash="dash"), hovertemplate="$%{y:,.0f}"), 1, 1)
+    fig.add_trace(go.Scatter(x=m.index, y=m["gold"], name="금 월평균", mode="lines",
+                             line=dict(color=GOLD, width=2.5), hovertemplate="$%{y:,.0f}"), 1, 1)
+    fig.add_trace(_line(m.index, m["gap_video"], "괴리율 (영상식)", ORANGE, hovertemplate="%{y:+.1f}%"), 2, 1)
+    fig.add_trace(go.Scatter(x=m.index, y=m["gap_ols"], name="괴리율 (고정 OLS)", mode="lines",
+                             line=dict(color=ORANGE, width=1.5, dash="dash"), hovertemplate="%{y:+.1f}%"), 2, 1)
+    fig.add_hline(y=0, line=dict(color=BASELINE, width=1), row=2, col=1)
+    for y, text, pos in [(-10, "저평가 −10%", "bottom left"), (10, "+10%", "bottom left"), (20, "고평가 +20%", "top left")]:
+        fig.add_hline(y=y, line=dict(color=BASELINE, dash="dot", width=1), annotation_text=text,
+                      annotation_position=pos, annotation_font_size=11, row=2, col=1)
+    fig.update_yaxes(tickprefix="$", tickformat=",", row=1, col=1)
+    fig.update_yaxes(ticksuffix="%", row=2, col=1)
+    _layout(fig, 640)
+    # 범례가 위 패널 제목과 겹치지 않게 한 줄 더 띄우고, 채우기 때문에 뒤집히는 순서를 바로잡는다
+    fig.update_layout(margin=dict(t=70), legend=dict(y=1.08, traceorder="normal"))
+    return fig
+
+
+def gold_sp_dxy_chart(m: pd.DataFrame, since: str) -> go.Figure:
+    """위: 금 ÷ S&P500 / 아래: 달러 인덱스 (월평균)."""
+    m = m[m.index >= since]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.55, 0.45],
+                        subplot_titles=("금 ÷ S&P500", "달러 인덱스"))
+    if "gold_to_sp500" in m:
+        fig.add_trace(_line(m.index, m["gold_to_sp500"], "금 ÷ S&P500", GOLD, hovertemplate="%{y:.3f}"), 1, 1)
+    fig.add_trace(_line(m.index, m["dxy"], "달러 인덱스", VIOLET, hovertemplate="%{y:.2f}"), 2, 1)
+    fig.update_layout(showlegend=False)
+    return _layout(fig, 520)

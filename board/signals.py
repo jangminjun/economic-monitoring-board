@@ -5,11 +5,11 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from . import analysis
+from . import analysis, gold
 from .config import KIM_AVG_SINCE, KIM_CAP_M2_BUY, SPREAD_LEAD_MONTHS, US_HY_ALERT
 
 CRITICAL, WARNING, INFO, GOOD = "critical", "warning", "info", "good"
-KR, US = "한국", "미국"
+KR, US, GOLD = "한국", "미국", "금"
 
 
 @dataclass
@@ -85,6 +85,7 @@ def evaluate(d: dict) -> list[Signal]:
         out.append(Signal(INFO, "뉴스심리지수와 선행지수 방향 엇갈림", f"{div.index[-1]:%Y.%m}"))
 
     out += kim_signals(d)
+    out += gold_signals(d)
 
     order = {CRITICAL: 0, WARNING: 1, INFO: 2, GOOD: 3}
     return sorted(out, key=lambda s: order[s.level])
@@ -135,3 +136,16 @@ def kim_signals(d: dict) -> list[Signal]:
         if v > avg + std:
             out.append(Signal(WARNING, "버핏지수(코스피 시가총액 / 명목 GDP) 고평가 구간", f"{v:.0f}% (평균 {avg:.0f}% + 1σ 초과)"))
     return out
+
+
+def gold_signals(d: dict) -> list[Signal]:
+    """금 괴리율 (마지막 종가 기준). 영상식 배지로 수준을 정하고 두 모델이 엇갈리면 함께 적는다."""
+    s = d.get("gold_spot")
+    if s is None:
+        return []
+    bv, bo = gold.badge(s.gap_video), gold.badge(s.gap_ols)
+    level = {"고평가": WARNING, "다소 고평가": INFO, "중립": None, "저평가": GOOD}[bv]
+    detail = f"영상식 {s.gap_video:+.1f}% · 2000~2023 고정 OLS {s.gap_ols:+.1f}% ({bo}), {s.asof:%m/%d} 종가 기준"
+    if level is None:
+        return [Signal(INFO, "금 모델 간 판단 엇갈림", detail, GOLD)] if bv != bo else []
+    return [Signal(level, f"금 {bv} 구간" + (" (모델 간 엇갈림)" if bv != bo else ""), detail, GOLD)]

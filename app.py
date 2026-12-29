@@ -8,7 +8,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from board import analysis, cache, charts, ecos, export, exports, fred, oecd, signals, yahoo
+from board import analysis, cache, charts, ecos, export, exports, fred, gold, oecd, signals, yahoo
 from board.config import (EXPORT_SECTORS, HP_LAMBDA, KIM_AVG_SINCE, KIM_CAP_M2_BUY, LEAD_CORR_SINCE, NSI_LEAD_RANGE,
                           SERIES, SPREAD_LEAD_MONTHS, US_HY_ALERT)
 
@@ -38,6 +38,10 @@ def load_all(max_age_hours: float, token: int, force: bool) -> tuple[dict, dict]
             errors[key] = err
     for key in yahoo.SERIES:
         raw[key], err = yahoo.load(key, max_age_hours, force)
+        if err:
+            errors[key] = err
+    for key in yahoo.DAILY:
+        raw[key], err = yahoo.load_daily(key, max_age_hours, force)
         if err:
             errors[key] = err
     for key in oecd.SERIES:
@@ -83,7 +87,21 @@ def build(raw: dict) -> dict:
             if not g.empty:
                 d["kospi_fit"], d["kospi_fair"], d["kospi_gap"] = fit, fair, g
     build_kim(raw, d, ex)
+    build_gold(raw, d)
     return d
+
+
+def build_gold(raw: dict, d: dict) -> None:
+    """금 월평균 프레임(두 모델 적정가·괴리율)과 마지막 종가 기준 요약."""
+    if not all(k in raw for k in ("gold", "dxy", "us10y", "us_cpi")):
+        return
+    m = gold.monthly_frame(raw["gold"], raw["dxy"], raw["us10y"], raw["us_cpi"], raw.get("sp500_daily"))
+    try:
+        ols = gold.fit_ols(m)
+    except ValueError:
+        return
+    d["gold_m"], d["gold_ols"] = gold.add_fair(m, ols), ols
+    d["gold_spot"] = gold.spot(d["gold_m"], raw["gold"], raw["dxy"], raw["us10y"], raw["us_cpi"], ols)
 
 
 def build_kim(raw: dict, d: dict, ex: pd.DataFrame) -> None:
@@ -173,7 +191,8 @@ with st.sidebar:
     st.subheader("데이터 상태")
     rows = []
     names = {**{k: s.name for k, s in SERIES.items()}, **{k: v[1] for k, v in fred.SERIES.items()},
-             **{k: v[1] for k, v in yahoo.SERIES.items()}, **{k: v[1] for k, v in oecd.SERIES.items()}}
+             **{k: v[1] for k, v in yahoo.SERIES.items()}, **{k: v[1] for k, v in yahoo.DAILY.items()},
+             **{k: v[1] for k, v in oecd.SERIES.items()}}
     for key, name in names.items():
         s = raw.get(key)
         age = cache.age_hours(key)
@@ -207,7 +226,7 @@ def header() -> list:
     st.title("경제 상황판")
     sigs = signals.evaluate(d)
     counts = []
-    for region in (signals.KR, signals.US):
+    for region in (signals.KR, signals.US, signals.GOLD):
         mine = [s for s in sigs if s.region == region]
         worst = mine[0].level if mine else signals.GOOD  # evaluate 는 심각한 순으로 정렬해 돌려준다
         counts.append(f"{LEVEL_STYLE[worst][0]} {region} 경보 {len(mine)}건")
@@ -235,6 +254,70 @@ def summary_us(sigs: list) -> None:
     metric(cols[2], "국채 10년 (월평균)", d.get("us_gs10"), "{:.2f}", "%", "{:+.2f}")
     metric(cols[3], "S&P500", d.get("sp500"), "{:,.0f}", delta_fmt="{:+,.0f}")
     show_signals([s for s in sigs if s.region == signals.US])
+
+
+def summary_gold(sigs: list) -> None:
+    s = d.get("gold_spot")
+    if s is None:
+        return missing("금 선물", "달러 인덱스", "미국 국채 10년", "미국 CPI")
+    cols = st.columns(4)
+    cols[0].metric("금 종가 (달러/온스)", f"${s.gold:,.0f}", f"전월 평균 대비 {(s.gold / s.prev['gold'] - 1) * 100:+.1f}%",
+                   help=f"{s.asof:%Y-%m-%d} 종가 (GC=F 선물)")
+    lo, hi = sorted([s.fair_video, s.fair_ols])
+    cols[1].metric("적정가: 두 모델의 범위" + (" (CPI 잠정)" if s.cpi_carried else ""), f"${lo:,.0f} ~ ${hi:,.0f}",
+                   help=f"영상식 ${s.fair_video:,.0f} · 2000~2023 고정 OLS ${s.fair_ols:,.0f}"
+                        + (f". 이번 달 CPI가 아직 발표되지 않아 {s.cpi_asof:%Y-%m} 값을 썼습니다" if s.cpi_carried else ""))
+    cols[2].metric("괴리율: 영상식", f"{s.gap_video:+.1f}%", gold.badge(s.gap_video), delta_color="off")
+    cols[3].metric("괴리율: 2000~2023 고정 OLS", f"{s.gap_ols:+.1f}%", gold.badge(s.gap_ols), delta_color="off")
+    show_signals([x for x in sigs if x.region == signals.GOLD])
+
+
+def tab_gold_fair():
+    m, s, ols = d.get("gold_m"), d.get("gold_spot"), d.get("gold_ols")
+    if m is None:
+        return missing("금 선물", "달러 인덱스", "미국 국채 10년", "미국 CPI")
+    st.markdown("**ln 금 = a + b·ln CPI + c·ln 달러 인덱스 + d·10년물 금리(%)**  ·  괴리율 = 금 / 적정가 − 1")
+    coef = pd.DataFrame({"영상식": gold.VIDEO, "2000~2023 고정 OLS": ols}).T
+    coef.columns = ["a (상수)", "b (ln CPI)", "c (ln 달러)", "d (10년물)"]
+    left, right = st.columns([3, 2])
+    with left:
+        st.dataframe(coef.style.format("{:+.3f}"), width="stretch")
+    with right:
+        st.markdown("**적정가 민감도 (영상식 기준)**")
+        for k, v in gold.sensitivity(gold.VIDEO).items():
+            st.markdown(f"- {k} → 적정가 **{v:+.1f}%**")
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2010, key="gold_since"))
+    show(charts.gold_fair_chart(m, since))
+    st.caption(f"차트와 표는 월평균이고, {m.index[-1]:%Y.%m}은 {s.asof:%m월 %d일}까지의 평균입니다. 위의 요약 카드는 마지막 종가로 계산합니다. "
+               "두 모델의 범위는 통계적 신뢰구간이 아니라 두 추정치의 차이이며, 실제 적정가는 범위 밖에 있을 수 있습니다. "
+               "영상식은 2026년까지의 데이터로 추정돼 전 구간에 사후 편향이 있고, 고정 OLS는 2024년 이후만 사후 편향이 없습니다. "
+               "2000~2026 월별 자료 점검에서 공적분 검정을 통과하지 못했으므로(p=0.55) 참고 지표로만 보세요.")
+    st.markdown(f"**입력 변수** (마지막 종가 {s.asof:%Y-%m-%d}, 전월 평균 대비)")
+    c1, c2, c3 = st.columns(3)
+    cpi_mom = d["us_cpi"].pct_change().iloc[-1] * 100
+    c1.metric("미국 CPI", f"{s.cpi:,.2f}", f"{cpi_mom:+.2f}% (전월 대비)", delta_color="off",
+              help=f"FRED CPIAUCSL 계절조정, {s.cpi_asof:%Y-%m} 발표분")
+    c2.metric("달러 인덱스", f"{s.dxy:.2f}", f"{(s.dxy / s.prev['dxy'] - 1) * 100:+.2f}%", delta_color="off")
+    c3.metric("미 10년물 금리", f"{s.us10y:.2f}%", f"{(s.us10y - s.prev['us10y']) * 100:+.1f}bp", delta_color="off")
+    table = m[["gold", "fair_video", "fair_ols", "gap_video", "gap_ols", "cpi", "dxy", "us10y"]].iloc[::-1].copy()
+    table.insert(5, "배지 (영상식)", table["gap_video"].map(gold.badge))
+    table.index = [f"{t:%Y-%m}" + (" (CPI 추정)" if p else "") for t, p in zip(table.index, m["cpi_provisional"].iloc[::-1])]
+    table.columns = ["금", "영상식", "고정 OLS", "괴리율 (영상식)", "괴리율 (고정 OLS)", "배지 (영상식)", "CPI", "달러", "10년물"]
+    st.dataframe(table.style.format({"금": "${:,.0f}", "영상식": "${:,.0f}", "고정 OLS": "${:,.0f}",
+                                     "괴리율 (영상식)": "{:+.1f}%", "괴리율 (고정 OLS)": "{:+.1f}%", "CPI": "{:.2f}",
+                                     "달러": "{:.2f}", "10년물": "{:.2f}%"}), width="stretch")
+    st.caption("배지 기준: −10% 이하 저평가, +10% 이하 중립, +20% 이하 다소 고평가, +20% 초과 고평가. "
+               "금은 선물(GC=F), 달러 인덱스(DX-Y.NYB)와 10년물(^TNX)은 Yahoo Finance 일간 종가입니다.")
+
+
+def tab_gold_sp_dxy():
+    m = d.get("gold_m")
+    if m is None:
+        return missing("금 선물", "달러 인덱스")
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2000, key="gold_sp_since"))
+    show(charts.gold_sp_dxy_chart(m, since))
+    st.caption("월평균 기준입니다. 금/S&P500 상대지수와 달러 인덱스는 수준으로는 상관이 약 −0.68이지만, "
+               "월간 변화율로는 약 −0.16이라 단기 타이밍 신호로는 약합니다 (2000.1~2026.11 점검).")
 
 
 def tab_cli():
@@ -577,6 +660,7 @@ KR_TABS = {
     "시장금리 vs 기준금리": tab_rates, "금리 vs 주가": tab_rate_stock_kr,
 }
 US_TABS = {"장단기 금리차": tab_us_spread, "신용스프레드": tab_credit_us, "금리 vs 주가": tab_rate_stock_us}
+GOLD_TABS = {"적정가": tab_gold_fair, "금/S&P500 · 달러": tab_gold_sp_dxy}
 
 
 def draw_tabs(groups: dict) -> None:
@@ -595,8 +679,9 @@ def body():
     reload()
     CHARTS.clear()
     sigs = header()
-    kr, us = st.tabs(["한국", "미국"])
-    for tab, region, summary, groups in [(kr, "한국", summary_kr, KR_TABS), (us, "미국", summary_us, US_TABS)]:
+    kr, us, au = st.tabs(["한국", "미국", "금"])
+    for tab, region, summary, groups in [(kr, "한국", summary_kr, KR_TABS), (us, "미국", summary_us, US_TABS),
+                                         (au, "금", summary_gold, GOLD_TABS)]:
         with tab:
             PATH[:] = [region]
             summary(sigs)

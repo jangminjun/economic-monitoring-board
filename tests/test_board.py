@@ -273,3 +273,56 @@ def test_export_numbering_names_and_files():
     assert export.to_pdf(pngs).startswith(b"%PDF")
     names = zipfile.ZipFile(io.BytesIO(export.to_zip(charts, pngs))).namelist()
     assert names[0] == "01_한국_장단기금리차(1).png" and len(names) == 3
+
+
+# ---------- 금 적정가 ----------
+def test_gold_badge_edges():
+    from board import gold
+    assert [gold.badge(v) for v in (-10, -9.9, 10, 10.1, 20, 20.1)] == \
+        ["저평가", "중립", "중립", "다소 고평가", "다소 고평가", "고평가"]
+
+
+def test_yahoo_daily_drops_unfinished_day():
+    from board import yahoo
+    days = ["2026-12-24 09:30", "2026-12-28 00:00", "2026-12-29 00:00"]
+    ts = [int(pd.Timestamp(x, tz="America/New_York").timestamp()) for x in days]
+    body = {"chart": {"result": [{"timestamp": ts, "indicators": {"quote": [{"close": [1.0, 2.0, 3.0]}]}}]}}
+    before = yahoo.parse_daily(body, pd.Timestamp("2026-12-29 10:00"))
+    assert list(before.index) == [pd.Timestamp("2026-12-24"), pd.Timestamp("2026-12-28")]
+    after = yahoo.parse_daily(body, pd.Timestamp("2026-12-29 17:30"))
+    assert after.iloc[-1] == 3.0
+
+
+def test_gold_monthly_frame_carries_cpi_and_recovers_ols():
+    from board import gold
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range("2000-01-03", "2024-03-15")
+    dxy = pd.Series(np.exp(rng.normal(np.log(95), 0.05, len(days))), days)
+    us10y = pd.Series(rng.uniform(1, 6, len(days)), days)
+    months = pd.date_range("2000-01-01", "2024-01-01", freq="MS")  # 2024년 2·3월 CPI는 미발표
+    cpi = pd.Series(np.linspace(170, 310, len(months)), months)
+    true = {"const": -4.0, "ln_cpi": 3.2, "ln_dxy": -1.4, "us10y": -0.12}
+    cpi_d = cpi.reindex(days.to_period("M").to_timestamp()).ffill().to_numpy()
+    g = pd.Series(np.exp(true["const"] + true["ln_cpi"] * np.log(cpi_d) + true["ln_dxy"] * np.log(dxy)
+                         + true["us10y"] * us10y), days)
+    m = gold.monthly_frame(g, dxy, us10y, cpi)
+    assert m.index[-1] == pd.Timestamp("2024-03-01")
+    assert m["cpi_provisional"].iloc[-2:].all() and not m["cpi_provisional"].iloc[:-2].any()
+    assert m["cpi"].iloc[-1] == pytest.approx(310)
+    ols = gold.fit_ols(m)
+    # 월평균의 로그는 로그의 평균과 조금 달라 근사로만 맞는다
+    assert ols["ln_cpi"] == pytest.approx(3.2, abs=0.1) and ols["us10y"] == pytest.approx(-0.12, abs=0.02)
+    m = gold.add_fair(m, ols)
+    assert (m["fair_low"] <= m["fair_high"]).all()
+    s = gold.spot(m, g, dxy, us10y, cpi, ols)
+    assert s.asof == days[-1] and s.cpi_carried and s.cpi_asof == pd.Timestamp("2024-01-01")
+    assert abs(s.gap_ols) < 5
+
+
+def test_gold_signal_region_and_split():
+    from types import SimpleNamespace
+    sig = signals.gold_signals({"gold_spot": SimpleNamespace(gap_video=14.0, gap_ols=61.0, asof=pd.Timestamp("2026-12-28"))})
+    assert len(sig) == 1 and sig[0].region == signals.GOLD and sig[0].level == signals.INFO
+    assert "엇갈림" in sig[0].title
+    assert signals.gold_signals({"gold_spot": SimpleNamespace(gap_video=0.0, gap_ols=5.0,
+                                                               asof=pd.Timestamp("2026-12-28"))}) == []
