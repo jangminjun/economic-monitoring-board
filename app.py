@@ -277,6 +277,9 @@ def tab_gold_fair():
     if m is None:
         return missing("금 선물", "달러 인덱스", "미국 국채 10년", "미국 CPI")
     st.markdown("**ln 금 = a + b·ln CPI + c·ln 달러 인덱스 + d·10년물 금리(%)**  ·  괴리율 = 금 / 적정가 − 1")
+    st.caption("영상식 = 김영익 교수가 2000년 1월~2026년 12월 24일 데이터로 회귀 분석해 소개한 계수 "
+               "(미국 CPI 1% 상승 → 금 +3.73%, 달러 인덱스 1% 하락 → 금 +1.38%). "
+               "출처: [「금과 S&P500의 흐름이 달라지고 있습니다」, 김영익의 경제스쿨, 2026-12-29](https://www.youtube.com/watch?v=yckNMy52ybo)")
     coef = pd.DataFrame({"영상식": gold.VIDEO, "2000~2023 고정 OLS": ols}).T
     coef.columns = ["a (상수)", "b (ln CPI)", "c (ln 달러)", "d (10년물)"]
     left, right = st.columns([3, 2])
@@ -290,7 +293,7 @@ def tab_gold_fair():
     show(charts.gold_fair_chart(m, since))
     st.caption(f"차트와 표는 월평균이고, {m.index[-1]:%Y.%m}은 {s.asof:%m월 %d일}까지의 평균입니다. 위의 요약 카드는 마지막 종가로 계산합니다. "
                "두 모델의 범위는 통계적 신뢰구간이 아니라 두 추정치의 차이이며, 실제 적정가는 범위 밖에 있을 수 있습니다. "
-               "영상식은 2026년까지의 데이터로 추정돼 전 구간에 사후 편향이 있고, 고정 OLS는 2024년 이후만 사후 편향이 없습니다. "
+               "영상식은 2026년 12월까지의 데이터로 추정돼 전 구간에 사후 편향이 있고, 고정 OLS는 2024년 이후만 사후 편향이 없습니다. "
                "2000~2026 월별 자료 점검에서 공적분 검정을 통과하지 못했으므로(p=0.55) 참고 지표로만 보세요.")
     st.markdown(f"**입력 변수** (마지막 종가 {s.asof:%Y-%m-%d}, 전월 평균 대비)")
     c1, c2, c3 = st.columns(3)
