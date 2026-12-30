@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from board import analysis, ecos, exports, fred, signals
+from board import analysis, ecos, exports, fred, kosis, signals
 from board.config import SERIES
 
 
@@ -44,6 +44,28 @@ def test_streak():
     assert analysis.streak(monthly([100, 101, 102, 103])) == 3
     assert analysis.streak(monthly([103, 101, 102, 101, 100])) == -2
     assert analysis.streak(monthly([100, 100])) == 0
+
+
+def test_inventory_ratio_uses_common_months():
+    r = analysis.inventory_ratio(monthly([110.0, 90.0, 95.0]), monthly([100.0, 120.0]))
+    assert r.tolist() == pytest.approx([110.0, 75.0])
+
+
+def test_kosis_parse_and_missing_chart():
+    html = '<div class="ChartArea" id="chartArea_641" data-vlarr="104.1|103.8|103.4" data-wrtpnttmarr="2026.09|2026.10|2026.11">'
+    s = kosis.parse(html, "641")
+    assert s.tolist() == [104.1, 103.8, 103.4] and s.index[-1] == pd.Timestamp("2026-11-01")
+    with pytest.raises(ValueError):
+        kosis.parse(html, "592")
+
+
+def test_kosis_update_recent():
+    base = monthly([104.2, 104.1, 103.7], "2026-08")
+    out = kosis.update_recent(base, monthly([104.1, 103.8, 103.4], "2026-09"))
+    assert out.tolist() == [104.2, 104.1, 103.8, 103.4]  # 새 달을 붙이고 수정된 10월도 반영
+    assert kosis.update_recent(base, monthly([1.0, 2.0], "2026-09")) is base   # 새 달이 없으면 ECOS 유지
+    assert kosis.update_recent(base, monthly([1.0], "2026-12")) is base        # 빈 달이 생기면 잇지 않음
+    assert kosis.update_recent(base, None) is base
 
 
 def test_spread_monthly_average_and_last_date():
@@ -138,7 +160,7 @@ def test_signals():
     assert "미국 신용스프레드 경계 수준 돌파" in titles
     assert "코스피 고평가 구간" in titles
     assert "선행지수 3개월 연속 하락" in titles
-    assert any(t.startswith("금리차 3개월간") for t in titles)
+    assert any(t.startswith("금리차 1개월간") for t in titles)
 
 
 # ---------- 시장금리 vs 기준금리 ----------

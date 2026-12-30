@@ -35,14 +35,14 @@ copy .env.example .env
 
 사이드바의 **전체 그래프 캡처**를 누르면, 지금 화면에 그려진 모든 그래프를 이미지로 만듭니다.
 
-- 각 탭에서 고른 기간·시차가 그대로 반영됩니다. 그래프마다 위에 탭 경로(예: 한국 › 적정 코스피 › HP 추세 이탈)를 제목으로 넣습니다.
+- 각 탭에서 고른 기간·시차가 그대로 반영됩니다. 그래프마다 위에 탭 경로(예: 한국 › 종합 › 적정 코스피 › HP 추세 이탈)를 제목으로 넣습니다.
 - 다 만들어지면 **PDF**(그래프 한 장이 한 쪽) 또는 **PNG(ZIP)** 로 받을 수 있습니다. 25개 기준 20초 안팎 걸립니다.
 - 이미지는 `kaleido` 패키지가 PC에 설치된 Chrome 또는 Edge로 그립니다.
 - 이미 만든 가상환경에서는 `.venv\Scripts\python -m pip install -r requirements.txt`로 `kaleido`를 한 번 설치해야 합니다.
 
 ## 데이터
 
-모든 지표를 ECOS·FRED·Yahoo Finance·OECD에서 자동으로 받습니다. 수출도 ECOS 「성질별 수출입」(901Y092)에서 받으며, 직접 입력하는 CSV는 없습니다.
+모든 지표를 ECOS·FRED·Yahoo Finance·OECD에서 자동으로 받습니다. 선행지수와 제조업 생산은 ECOS에 아직 없는 최근 달을 KOSIS 경제상황판에서 보충합니다. 수출도 ECOS 「성질별 수출입」(901Y092)에서 받으며, 직접 입력하는 CSV는 없습니다.
 
 ## 테스트
 
@@ -54,7 +54,7 @@ copy .env.example .env
 |------|------|
 | [app.py](app.py) | Streamlit 화면 |
 | [board/config.py](board/config.py) | ECOS 통계 코드, 모델 계수, 선행 시차, 경계값 |
-| [board/ecos.py](board/ecos.py), [board/fred.py](board/fred.py), [board/yahoo.py](board/yahoo.py), [board/oecd.py](board/oecd.py) | 데이터 받기 (한국은행, 미 연준, Yahoo Finance, OECD) |
+| [board/ecos.py](board/ecos.py), [board/fred.py](board/fred.py), [board/yahoo.py](board/yahoo.py), [board/oecd.py](board/oecd.py), [board/kosis.py](board/kosis.py) | 데이터 받기 (한국은행, 미 연준, Yahoo Finance, OECD, 국가데이터처) |
 | [board/cache.py](board/cache.py) | 로컬 캐시 |
 | [board/analysis.py](board/analysis.py) | 금리차, 이동평균, 시차 상관, 적정 코스피 회귀, HP 필터, 시가총액 비율 |
 | [board/exports.py](board/exports.py) | 수출(ECOS) 가공, 조업일수 |

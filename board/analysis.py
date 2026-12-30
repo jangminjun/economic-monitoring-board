@@ -32,6 +32,12 @@ def streak(s: pd.Series) -> int:
     return int(sign * n)
 
 
+# ---------- 17. 재고율지수 ----------
+def inventory_ratio(inventory: pd.Series, shipment: pd.Series) -> pd.Series:
+    """재고율지수 = 재고지수 / 출하지수 × 100 (둘 다 계절조정)."""
+    return (inventory / shipment * 100).dropna().rename("inv_ratio")
+
+
 # ---------- 2. 장단기 금리차 ----------
 @dataclass
 class Spread:
@@ -174,7 +180,7 @@ def trend_gap(s: pd.Series, lam: float) -> pd.DataFrame:
 
 
 def yoy_ma3(total: pd.Series) -> pd.Series:
-    """월 수출액 전년동월비(%)의 3개월 이동평균."""
+    """월간 시계열(수출액, 생산지수 등) 전년동월비(%)의 3개월 이동평균."""
     return (total.pct_change(12, fill_method=None) * 100).rolling(3).mean().dropna().rename("yoy_ma3")
 
 

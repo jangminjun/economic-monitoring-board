@@ -1,5 +1,6 @@
 """Plotly 차트. 단위가 다른 두 지표는 두 축을 한 차트에 겹치지 않고,
-x축을 공유하는 위아래 패널로 나누거나 표준화(z-score)해서 한 축에 그린다."""
+x축을 공유하는 위아래 패널로 나누거나 표준화(z-score)해서 한 축에 그린다.
+예외: cli_vs_market_rate 는 참고 자료의 화면을 그대로 옮긴 것이라 좌우 두 축을 쓴다."""
 from __future__ import annotations
 
 import pandas as pd
@@ -58,6 +59,52 @@ def cli_chart(cli: pd.Series) -> go.Figure:
     fig.add_hline(y=100, line=dict(color=BASELINE, dash="dot", width=1))
     fig.update_layout(showlegend=False)
     return _layout(fig, 320)
+
+
+# ---------- 17. 재고율지수 ----------
+def inventory_chart(ratio: pd.Series, prod_ma3: pd.Series | None, since: str) -> go.Figure:
+    """위: 제조업 재고율지수 / 아래: 제조업 생산 전년동월비 3개월 평균."""
+    rows = 2 if prod_ma3 is not None else 1
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                        subplot_titles=("제조업 재고율지수 (재고 ÷ 출하 × 100)",
+                                        "제조업 생산 증가율 3개월 이동평균 (전년동월비, %)")[:rows])
+    r = ratio[ratio.index >= since]
+    fig.add_trace(_line(r.index, r, "재고율지수", RED, hovertemplate="%{y:.1f}"), 1, 1)
+    fig.add_hline(y=100, line=dict(color=BASELINE, dash="dot", width=1), row=1, col=1)
+    if prod_ma3 is not None:
+        p = prod_ma3[prod_ma3.index >= since]
+        fig.add_trace(_line(p.index, p, "제조업 생산 증가율 3개월 평균", GREEN, hovertemplate="%{y:+.1f}%"), 2, 1)
+        fig.add_hline(y=0, line=dict(color=BASELINE, width=1), row=2, col=1)
+        fig.update_yaxes(ticksuffix="%", row=2, col=1)
+    fig.update_layout(showlegend=False)
+    return _layout(fig, 560 if rows == 2 else 320)
+
+
+# ---------- 18. 경제심리지수 ----------
+def esi_vs_cli(esi: pd.Series, cli: pd.Series, since: str) -> go.Figure:
+    """경제심리지수와 선행지수 순환변동치를 표준화해 한 축에 겹친다. 마우스를 올리면 원래 값."""
+    fig = go.Figure()
+    for s, name, color in [(cli, "선행지수 순환변동치", BLUE), (esi, "경제심리지수", GREEN)]:
+        s = s[s.index >= since]
+        fig.add_trace(_line(s.index, zscore(s), name, color, customdata=s, hovertemplate="%{customdata:.1f}"))
+    fig.add_hline(y=0, line=dict(color=BASELINE, dash="dot", width=1))
+    fig.update_yaxes(title_text="z-score (표준화)")
+    return _layout(fig, 420)
+
+
+# ---------- 19. 시장금리와 선행지수 ----------
+def cli_vs_market_rate(cli: pd.Series, rate_m: pd.Series, since: str) -> go.Figure:
+    """선행지수 순환변동치(좌)와 국고채 3년 월평균(우). 축은 96~106, 0~5%가 기본이고 값이 벗어나면 넓힌다."""
+    c, r = cli[cli.index >= since], rate_m[rate_m.index >= since]
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(_line(c.index, c, "선행지수 순환변동치 (좌)", RED, hovertemplate="%{y:.1f}"), secondary_y=False)
+    fig.add_trace(_line(r.index, r, "국고채 3년 (우, %)", GREEN, hovertemplate="%{y:.2f}%"), secondary_y=True)
+    _layout(fig, 460)
+    fig.update_yaxes(range=[min(96, c.min() - 0.5), max(106, c.max() + 0.5)], tickformat=".1f",
+                     tickfont_color=RED, secondary_y=False)
+    fig.update_yaxes(range=[min(0, r.min() - 0.2), max(5, r.max() + 0.2)], tickformat=".1f", ticksuffix="%",
+                     tickfont_color=GREEN, showgrid=False, secondary_y=True)
+    return fig
 
 
 # ---------- 2. 장단기 금리차 ----------

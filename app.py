@@ -8,8 +8,8 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from board import analysis, cache, charts, ecos, export, exports, fred, gold, oecd, signals, yahoo
-from board.config import (EXPORT_SECTORS, HP_LAMBDA, KIM_AVG_SINCE, KIM_CAP_M2_BUY, LEAD_CORR_SINCE, NSI_LEAD_RANGE,
+from board import analysis, cache, charts, ecos, export, exports, fred, gold, kosis, oecd, signals, yahoo
+from board.config import (EXPORT_SECTORS, HP_LAMBDA, KIM_AVG_SINCE, KIM_CAP_M2_BUY, LEAD_CORR_SINCE, NSI_LEAD_MONTHS,
                           SERIES, SPREAD_LEAD_MONTHS, US_HY_ALERT)
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -32,6 +32,11 @@ def load_all(max_age_hours: float, token: int, force: bool) -> tuple[dict, dict]
         raw[key], err = ecos.load(s, max_age_hours, force)
         if err:
             errors[key] = err
+    for key in kosis.SERIES:  # ECOS에 아직 없는 최근 달 보충
+        recent, err = kosis.load(key, max_age_hours, force)
+        raw[key] = kosis.update_recent(raw[key], recent)
+        if err:
+            errors[f"kosis_{key}"] = err
     for key in fred.SERIES:
         raw[key], err = fred.load(key, max_age_hours, force)
         if err:
@@ -70,6 +75,14 @@ def build(raw: dict) -> dict:
             d["nsi_ma3"] = ma
             if "cli_cycle" in raw:
                 d["nsi_cli_diverge"] = analysis.divergence(ma, raw["cli_cycle"])
+    if "mfg_inv_sa" in raw and "mfg_ship_sa" in raw:
+        ratio = analysis.inventory_ratio(raw["mfg_inv_sa"], raw["mfg_ship_sa"])
+        if not ratio.empty:
+            d["inv_ratio"] = ratio
+    if "mfg_prod" in raw:
+        ma3 = analysis.yoy_ma3(raw["mfg_prod"])
+        if not ma3.empty:
+            d["mfg_prod_ma3"] = ma3
     ex = exports.build_exports(raw.get("export_total"))
     d["exports"] = ex
     d["sector_exports"] = exports.build_sector_exports({name: raw.get(k) for k, name in EXPORT_SECTORS.items()})
@@ -334,6 +347,63 @@ def tab_cli():
     c3.metric("100 대비", "위" if cli.iloc[-1] >= 100 else "아래")
     since = st.slider("시작 연도", 2000, datetime.now().year, 2015, key="cli_since")
     show(charts.cli_chart(cli[cli.index >= str(since)]))
+    st.caption(f"최근 자료 {cli.index[-1]:%Y.%m}. 한국은행 ECOS 자료에, ECOS에 아직 올라오지 않은 최근 발표분은 "
+               "국가데이터처 KOSIS 경제상황판 값으로 보충합니다.")
+
+
+def forecast_note(s: pd.Series, name: str, inverse: bool = False, lead: int | None = None) -> None:
+    """선행지수 예상용 지표라는 표시와, 데이터로 계산한 선행지수와의 관계. lead 를 주면 그 시차를 기준으로 적는다."""
+    msg = "**선행지수 순환변동치의 선행지표** — 앞으로의 선행지수를 예상하기 위한 지표입니다."
+    cli = d.get("cli_cycle")
+    if cli is not None and lead is not None:
+        c = analysis.lead_correlation(s, cli, [lead], LEAD_CORR_SINCE)["corr"].iloc[0]
+        msg += f" {name}는 선행지수 순환변동치보다 약 **{lead}개월** 앞섭니다 ({LEAD_CORR_SINCE[:4]}년 이후 상관계수 {c:.2f})."
+    elif cli is not None:
+        corr = analysis.lead_correlation(s, cli, range(0, 13), LEAD_CORR_SINCE)
+        best = corr.loc[corr["corr"].idxmin() if inverse else corr["corr"].idxmax()]
+        lag = int(best["lag"])
+        when = f"{lag}개월 앞설 때" if lag else "같은 달끼리 비교할 때"
+        msg += (f" {LEAD_CORR_SINCE[:4]}년 이후 {name}는 선행지수 순환변동치와 {'반대로' if inverse else '같은 방향으로'} 움직이는 편이며, "
+                f"{when} 관계가 가장 강합니다 (상관계수 {best['corr']:.2f}).")
+    st.info(msg, icon="🔭")
+
+
+def tab_esi():
+    esi, cli = d.get("esi"), d.get("cli_cycle")
+    if esi is None or cli is None:
+        return missing("경제심리지수", "선행지수 순환변동치")
+    forecast_note(esi, "경제심리지수")
+    n = analysis.streak(esi)
+    c1, c2, c3 = st.columns(3)
+    metric(c1, "경제심리지수", esi, "{:.1f}", delta_fmt="{:+.1f}")
+    c2.metric("연속", f"{abs(n)}개월 {'상승' if n > 0 else '하락' if n < 0 else '보합'}")
+    metric(c3, "선행지수 순환변동치", cli, "{:.1f}", delta_fmt="{:+.1f}")
+    since = str(st.slider("시작 연도", 2003, datetime.now().year, 2015, key="esi_since"))
+    show(charts.esi_vs_cli(esi, cli, since))
+    st.caption(f"최근 자료는 경제심리지수 {esi.index[-1]:%Y.%m}, 선행지수 {cli.index[-1]:%Y.%m}입니다. "
+               "경제심리지수가 먼저 발표되므로 아직 나오지 않은 선행지수의 방향을 가늠하는 데 씁니다. "
+               "경제심리지수는 기업과 소비자의 심리를 합친 지수로, 100보다 높으면 과거 평균보다 낙관적입니다 (원계열). "
+               "두 지표는 움직이는 폭이 달라 표준화(z-score)해 한 축에 그렸고, 마우스를 올리면 원래 값이 보입니다. "
+               "자료: 한국은행, 국가데이터처 (ECOS).")
+
+
+def tab_inventory():
+    ratio, prod = d.get("inv_ratio"), d.get("mfg_prod_ma3")
+    if ratio is None:
+        return missing("제조업 재고지수", "제조업 출하지수")
+    forecast_note(ratio, "재고율지수", inverse=True)
+    c1, c2, c3 = st.columns(3)
+    # 재고율 상승은 경기에 부정적이라 오르면 빨간색으로 표시한다
+    c1.metric("재고율지수", f"{ratio.iloc[-1]:.1f}", f"{ratio.iloc[-1] - ratio.iloc[-2]:+.1f} (전월 대비)",
+              delta_color="inverse", help=f"{ratio.index[-1]:%Y.%m}")
+    year_ago = ratio.get(ratio.index[-1] - pd.DateOffset(years=1))
+    c2.metric("1년 전보다", "-" if year_ago is None else f"{ratio.iloc[-1] - year_ago:+.1f}")
+    metric(c3, "제조업 생산 증가율 (3개월 평균)", prod, "{:+.1f}", "%", "{:+.1f}")
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2000, key="inv_since"))
+    show(charts.inventory_chart(ratio, prod, since))
+    st.caption("재고율지수 = 제조업 재고지수 ÷ 출하지수 × 100 (계절조정, 2020=100). 오르면 출하에 비해 재고가 쌓인다는 뜻으로, "
+               "생산이 함께 둔화하면 경기 둔화 신호로 봅니다. 월별 변동이 크므로 한 달 값보다 몇 달의 흐름을 보세요. "
+               "생산은 원지수 전년동월비의 3개월 이동평균입니다. 자료: 국가데이터처 산업활동동향 (한국은행 ECOS).")
 
 
 def tab_exports():
@@ -363,6 +433,7 @@ def tab_spread():
     sp, cli, gdp = d.get("kr_spread"), d.get("cli_cycle"), d.get("gdp_yoy")
     if sp is None:
         return missing("국고채 1년·10년")
+    forecast_note(sp.monthly, "장단기 금리차", lead=SPREAD_LEAD_MONTHS)
     st.caption(f"금리차 = 국고채 10년 − 1년. 진행 중인 달은 {sp.last_date:%Y년 %m월 %d일}까지의 평균입니다.")
     since = str(st.slider("시작 연도", 2001, datetime.now().year, 2015, key="sp_since"))
     if cli is not None:
@@ -387,18 +458,18 @@ def tab_nsi():
     nsi, cli = d.get("nsi_ma3"), d.get("cli_cycle")
     if nsi is None or cli is None:
         return missing("뉴스심리지수", "선행지수 순환변동치")
+    forecast_note(nsi, "뉴스심리지수(3개월 이동평균)", lead=NSI_LEAD_MONTHS)
     corr = analysis.lead_correlation(nsi, cli, range(0, 7), LEAD_CORR_SINCE)
     best = int(corr.loc[corr["corr"].idxmax(), "lag"])
-    lo, hi = NSI_LEAD_RANGE
     c1, c2 = st.columns([1, 2])
-    lead = c1.slider("뉴스심리지수를 앞당길 개월 수", 0, 6, min(max(best, lo), hi))
-    since = str(c2.slider("시작 연도", 2005, datetime.now().year, 2015, key="nsi_since"))
+    lead = c1.slider("뉴스심리지수를 앞당길 개월 수", 0, 6, NSI_LEAD_MONTHS)
+    since = str(c2.slider("시작 연도", 2005, datetime.now().year, 2008, key="nsi_since"))
     show(charts.nsi_vs_cli(nsi, cli, lead, since, d["nsi_cli_diverge"]))
     st.caption("두 지표는 움직이는 폭이 달라서 표준화(z-score)해 한 축에 그렸습니다. 회색 띠는 전월 대비 방향이 엇갈린 달입니다. "
                "마우스를 올리면 원래 값이 보입니다.")
     st.markdown(f"**선행 시차별 상관계수** — 가장 높은 시차: **{best}개월** (상관계수 {corr['corr'].max():.2f}). "
-                f"기준 범위: {lo}~{hi}개월")
-    show(charts.lead_corr_chart(corr, "개월", set(range(lo, hi + 1))))
+                f"기준으로 쓰는 시차: {NSI_LEAD_MONTHS}개월")
+    show(charts.lead_corr_chart(corr, "개월", {NSI_LEAD_MONTHS}))
 
 
 def tab_kospi():
@@ -470,6 +541,27 @@ def tab_credit_us():
         return missing("미국 하이일드 스프레드")
     show(charts.us_hy_chart(hy, US_HY_ALERT))
     st.caption(f"경계 수준은 장기 평균 {US_HY_ALERT}%입니다. FRED는 이 지표를 최근 3년치만 제공합니다.")
+
+
+def tab_market_rate():
+    cli, ktb3 = d.get("cli_cycle"), d.get("ktb_3y")
+    if cli is None or ktb3 is None:
+        return missing("선행지수 순환변동치", "국고채 3년")
+    rate_m = analysis.to_month(ktb3)
+    st.markdown("**선행지수 순환변동치가 하락할 때 시장금리도 하락하는지 봅니다.**")
+    n = analysis.streak(cli)
+    c1, c2, c3 = st.columns(3)
+    metric(c1, "선행지수 순환변동치", cli, "{:.1f}", delta_fmt="{:+.1f}")
+    c2.metric("선행지수 연속", f"{abs(n)}개월 {'상승' if n > 0 else '하락' if n < 0 else '보합'}")
+    metric(c3, "국고채 3년 (월평균)", rate_m, "{:.2f}", "%", "{:+.2f}")
+    since = str(st.slider("시작 연도", 2000, datetime.now().year, 2011, key="mr_since"))
+    show(charts.cli_vs_market_rate(cli, rate_m, since))
+    level = analysis.lead_correlation(cli, rate_m, [0], since)["corr"].iloc[0]
+    change = analysis.lead_correlation(cli.diff(6).dropna(), rate_m.diff(6).dropna(), [0], since)["corr"].iloc[0]
+    st.caption(f"왼쪽 축은 선행지수, 오른쪽 축은 금리입니다. {since}년 이후 같은 달끼리의 상관계수는 수준 {level:.2f}, "
+               f"6개월 변화 {change:.2f}입니다. 두 축의 눈금은 따로 정한 것이라 선이 겹치거나 만나는 위치에는 의미가 없습니다. "
+               f"{rate_m.index[-1]:%Y.%m} 금리는 {ktb3.index[-1]:%m월 %d일}까지의 평균입니다. "
+               "자료: 한국은행 ECOS (원자료: 금융투자협회, 국가데이터처).")
 
 
 def tab_rates():
@@ -657,10 +749,33 @@ def tab_fair():
     draw_tabs(FAIR_TABS)
 
 
+# 선행지수 순환변동치를 예상하기 위한 지표들
+LEADING_TABS = {"장단기 금리차": tab_spread, "재고율지수": tab_inventory, "경제심리지수": tab_esi,
+                "뉴스심리지수": tab_nsi}
+
+
+def tab_leading():
+    draw_tabs(LEADING_TABS)
+
+
+RATE_TABS = {"시장금리 vs 선행지수": tab_market_rate, "시장금리 vs 기준금리": tab_rates}
+
+
+def tab_rate_group():
+    draw_tabs(RATE_TABS)
+
+
+TOTAL_TABS = {"적정 코스피": tab_fair, "금리 vs 주가": tab_rate_stock_kr}
+
+
+def tab_total():
+    draw_tabs(TOTAL_TABS)
+
+
 KR_TABS = {
-    "선행지수": tab_cli, "OECD 선행지수": tab_oecd, "수출": tab_exports, "수출 증가율 3개월 평균": tab_export_ma3,
-    "장단기 금리차": tab_spread, "뉴스심리 vs 선행지수": tab_nsi, "적정 코스피": tab_fair, "신용스프레드": tab_credit_kr,
-    "시장금리 vs 기준금리": tab_rates, "금리 vs 주가": tab_rate_stock_kr,
+    "종합": tab_total, "선행지수": tab_cli, "선행지수 선행지표": tab_leading, "OECD 선행지수": tab_oecd, "수출": tab_exports, "수출 증가율 3개월 평균": tab_export_ma3,
+    "신용스프레드": tab_credit_kr,
+    "시장금리": tab_rate_group,
 }
 US_TABS = {"장단기 금리차": tab_us_spread, "신용스프레드": tab_credit_us, "금리 vs 주가": tab_rate_stock_us}
 GOLD_TABS = {"적정가": tab_gold_fair, "금/S&P500 · 달러": tab_gold_sp_dxy}
